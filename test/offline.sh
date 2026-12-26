@@ -482,6 +482,41 @@ WM_ROOT="$WM_ROOT_BAK"
 is "purge resets route_localnet"   "2" "$(grep -c 'route_localnet=0' "${WM_ROOT}/lib/purge.sh" || true)"
 is "purge never touches ip_forward" "0" "$(grep -c 'ip_forward *= *0\|ip_forward=0' "${WM_ROOT}/lib/purge.sh" || true)"
 
+# ===========================================================================
+sect "Iran-v2ray-rules GeoIP/GeoSite, multi-IP sendThrough & warp_enabled"
+singbox_available_geoip_rulesets() { printf '%s\n' "$@"; }
+is "geosite URL points to Iran-v2ray-rules" \
+   "https://raw.githubusercontent.com/FDeghy/Iran-v2ray-rules/release/srs/geosite-ir.srs" \
+   "$(_singbox_geosite_url ir)"
+is "geoip URL points to Iran-v2ray-rules" \
+   "https://raw.githubusercontent.com/FDeghy/Iran-v2ray-rules/release/srs/ir.srs" \
+   "$(_singbox_geoip_url ir)"
+
+# Test geoip/direct_geosite/direct_geoip + multi-IP sendThrough
+conf_set source_ips "104.234.138.48 163.5.214.239 82.39.154.129"
+conf_set preserve_source_ips auto
+conf_set warp_geoip "openai"
+conf_set direct_geoip "ir"
+conf_set direct_geosite "category-ir"
+conf_set warp_enabled 0
+ADS=0
+singbox_write_config >/dev/null 2>&1
+is "multi-IP + geoip generates valid JSON" "0" "$(jq -e . "$WM_SINGBOX_CONF" >/dev/null 2>&1; echo $?)"
+is "multi-IP + geoip has no undeclared rule-set" "" "$(undeclared)"
+is "multi-IP creates 3 extra tproxy inbounds" "3" "$(jq '[.inbounds[].tag | select(startswith("tproxy4-"))] | length' "$WM_SINGBOX_CONF")"
+is "multi-IP binds France IP outbound" "163.5.214.239" "$(jq -r '.outbounds[] | select(.tag=="direct-163-5-214-239") | .inet4_bind_address' "$WM_SINGBOX_CONF")"
+is "multi-IP binds UK IP outbound" "82.39.154.129" "$(jq -r '.outbounds[] | select(.tag=="direct-82-39-154-129") | .inet4_bind_address' "$WM_SINGBOX_CONF")"
+is "multi-IP binds Canada IP outbound" "104.234.138.48" "$(jq -r '.outbounds[] | select(.tag=="direct-104-234-138-48") | .inet4_bind_address' "$WM_SINGBOX_CONF")"
+is "multi-IP has fallback rule for France inbound" "direct-163-5-214-239" "$(jq -r '.route.rules[] | select(.inbound==["tproxy4-163-5-214-239"] and ((.domain // .domain_suffix // .rule_set) == null)) | .outbound' "$WM_SINGBOX_CONF")"
+is "geoip-ir declared in rule_set" "1" "$(jq '[.route.rule_set[].tag | select(.=="geoip-ir")] | length' "$WM_SINGBOX_CONF")"
+is "geoip-openai declared in rule_set" "1" "$(jq '[.route.rule_set[].tag | select(.=="geoip-openai")] | length' "$WM_SINGBOX_CONF")"
+is "geosite-category-ir declared in rule_set" "1" "$(jq '[.route.rule_set[].tag | select(.=="geosite-category-ir")] | length' "$WM_SINGBOX_CONF")"
+is "warp_enabled=0 disables warp_is_enabled" "1" "$(warp_is_enabled; echo $?)"
+eval "$(sed -n '/^warp_is_healthy() {/,/^}/p' "${WM_ROOT}/lib/warp.sh")"
+singbox_write_config >/dev/null 2>&1
+is "warp_enabled=0 puts warp outbound on direct mark" "$WM_MARK_DIRECT" "$(jq -r '.outbounds[] | select(.tag=="warp") | .routing_mark' "$WM_SINGBOX_CONF")"
+conf_set source_ips ""; conf_set warp_geoip ""; conf_set direct_geoip ""; conf_set direct_geosite ""; conf_set warp_enabled 1
+
 printf '\n'
 printf '  \033[1mResult:\033[0m \033[32m%d passed\033[0m  \033[31m%d failed\033[0m\n\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

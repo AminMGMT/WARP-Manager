@@ -78,6 +78,11 @@ WM_WARP_ENDPOINT_PORT="2408"
 WM_XSET4="warpx4"
 WM_XSET6="warpx6"
 
+# Rule-set (.srs) sources: Iran-v2ray-rules first (supports both GeoSite and GeoIP),
+# with SagerNet/sing-geosite as fallback for provider categories not published there.
+WM_IRAN_RULES_SRS_BASE="https://raw.githubusercontent.com/FDeghy/Iran-v2ray-rules/release/srs"
+WM_SAGERNET_GEOSITE_BASE="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set"
+
 # geosite domain source (v2fly community list)
 WM_GEOSITE_BASE="https://raw.githubusercontent.com/v2fly/domain-list-community/master/data"
 

@@ -206,8 +206,18 @@ _warp_conf_changed() {
     [[ "$(sha1sum "$WM_WG_CONF" 2>/dev/null | cut -d' ' -f1)" != "$(cat "$WM_WG_CONF_STAMP" 2>/dev/null)" ]]
 }
 
+# Official toggle: warp_enabled=0 keeps sing-box/nftables/adblock running in direct mode
+# without starting or probing the WireGuard tunnel. Default is 1 (enabled).
+warp_is_enabled() { [[ "$(conf_get warp_enabled 1)" != "0" ]]; }
+warp_enable()     { conf_set warp_enabled 1; }
+warp_disable()    { conf_set warp_enabled 0; }
+
 warp_up() {
     require_root
+    if ! warp_is_enabled; then
+        log_info "WARP is disabled (warp_enabled=0); skipping wg-quick@${WM_IFACE}."
+        return 0
+    fi
     warp_ensure_config || { log_error "WARP is not configured (registration blocked?). Import an account or retry."; return 1; }
     _warp_sysctl
     systemctl enable "wg-quick@${WM_IFACE}" >/dev/null 2>&1 || true
@@ -281,6 +291,7 @@ WM_WARP_HANDSHAKE_MAX_AGE="${WM_WARP_HANDSHAKE_MAX_AGE:-180}"
 WM_V6_CACHE="${WM_STATE_DIR}/warp-v6-ok"
 WM_V6_CACHE_TTL=300
 warp_v6_works() {
+    warp_is_enabled || return 1
     wm_have_v6 || return 1
     warp_is_up || return 1
     if [[ -f "$WM_V6_CACHE" ]]; then
@@ -299,6 +310,7 @@ warp_v6_works() {
 }
 
 warp_is_healthy() {
+    warp_is_enabled || return 1
     warp_is_up || return 1
     local hs now
     hs="$(wg show "$WM_IFACE" latest-handshakes 2>/dev/null | awk '{print $2; exit}')"

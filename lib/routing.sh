@@ -160,6 +160,54 @@ routing_forward_ifaces() {
 
 routing_forward_active() { [[ -n "$(routing_forward_ifaces)" ]]; }
 
+# --- multi-IP sendThrough preservation -----------------------------------
+# On a server with multiple public IPv4 addresses (e.g. Xray freedom outbounds using
+# `sendThrough`), redirecting everything into a single unbound sing-box `direct`
+# outbound forces the kernel to pick the interface's primary IP for every connection.
+#
+# When preserve_source_ips is active (auto: 2+ global IPv4s, or on), each source IP
+# gets its own loopback tproxy port (WM_SINGBOX_PORT+1, +2, ...) and a matching
+# sing-box `direct` outbound with `inet4_bind_address` set to that exact IP.
+# Override the auto-detected list with `source_ips=IP1 IP2 ...` in manager.conf.
+wm_preserve_source_ips_mode() {
+    local m; m="$(conf_get preserve_source_ips auto)"
+    case "$m" in on|off|auto) printf '%s' "$m" ;; *) printf 'auto' ;; esac
+}
+
+wm_source_ips() {
+    local custom; custom="$(conf_get source_ips "")"
+    if [[ -n "$custom" ]]; then
+        printf '%s\n' "${custom//,/ }" | tr ' ' '\n' \
+            | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | awk '!seen[$0]++'
+        return 0
+    fi
+    ip -4 -o addr show scope global 2>/dev/null \
+        | awk -v w="$WM_IFACE" '$2 != w && $2 != "lo" { split($4, a, "/"); print a[1] }' \
+        | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' \
+        | awk '!seen[$0]++'
+}
+
+# Print "<ip> <port> <tag>" lines when multi-IP preservation should be active.
+# Empty output means keep the classic single-inbound layout.
+wm_source_ip_entries() {
+    local mode; mode="$(wm_preserve_source_ips_mode)"
+    [[ "$mode" == off ]] && return 0
+    local -a ips=()
+    local ip
+    while read -r ip; do
+        [[ -n "$ip" ]] && ips+=("$ip")
+    done < <(wm_source_ips)
+    if [[ "$mode" == auto && ${#ips[@]} -lt 2 ]]; then
+        return 0
+    fi
+    [[ ${#ips[@]} -eq 0 ]] && return 0
+    local port=$(( WM_SINGBOX_PORT + 1 ))
+    for ip in "${ips[@]}"; do
+        printf '%s %s %s\n' "$ip" "$port" "${ip//./-}"
+        port=$(( port + 1 ))
+    done
+}
+
 routing_apply() {
     require_root
     has_cmd nft || die "nftables (nft) is not installed."
@@ -213,6 +261,13 @@ routing_apply() {
     }
 "
     fi
+    local sip_rules="" sip_ip sip_port sip_tag sip_list=""
+    while read -r sip_ip sip_port sip_tag; do
+        [[ -z "$sip_ip" ]] && continue
+        sip_list+="${sip_list:+, }${sip_ip}:${sip_port}"
+        sip_rules+="        meta mark ${WM_TPROXY_MARK} ip saddr ${sip_ip} meta nfproto ipv4 meta l4proto tcp tproxy ip to 127.0.0.1:${sip_port} accept"$'\n'
+        [[ "$qmode" == route ]] && sip_rules+="        meta mark ${WM_TPROXY_MARK} ip saddr ${sip_ip} meta nfproto ipv4 meta l4proto udp tproxy ip to 127.0.0.1:${sip_port} accept"$'\n'
+    done < <(wm_source_ip_entries)
     # v6 tproxy/mark lines are emitted only when the host has IPv6 (see the $( … )
     # blocks inside the ruleset), so a v4-only box stays clean.
     # Rebuild idempotently: ensure the table exists, delete it, then recreate — so a
@@ -237,7 +292,7 @@ ${fwd_chain}
     # 443 listener, ...) is never touched.
     chain mangle_prerouting {
         type filter hook prerouting priority mangle; policy accept;
-        meta mark ${WM_TPROXY_MARK} meta nfproto ipv4 meta l4proto tcp tproxy ip to 127.0.0.1:${WM_SINGBOX_PORT} accept
+${sip_rules}        meta mark ${WM_TPROXY_MARK} meta nfproto ipv4 meta l4proto tcp tproxy ip to 127.0.0.1:${WM_SINGBOX_PORT} accept
 $( [[ "$qmode" == route ]] && printf '        meta mark %s meta nfproto ipv4 meta l4proto udp tproxy ip to 127.0.0.1:%s accept' "$WM_TPROXY_MARK" "$WM_SINGBOX_PORT" )
 $( [[ "$v6" -eq 1 ]] && printf '        meta mark %s meta nfproto ipv6 meta l4proto tcp tproxy ip6 to [::1]:%s accept' "$WM_TPROXY_MARK" "$WM_SINGBOX_PORT" )
 $( [[ "$v6" -eq 1 && "$qmode" == route ]] && printf '        meta mark %s meta nfproto ipv6 meta l4proto udp tproxy ip6 to [::1]:%s accept' "$WM_TPROXY_MARK" "$WM_SINGBOX_PORT" )
@@ -290,6 +345,9 @@ EOF
     fi
     if [[ -n "$fwd_pats" ]]; then
         log_info "Forwarded client traffic is diverted too ($(printf '%s' "$fwd_pats" | tr '\n' ' '))."
+    fi
+    if [[ -n "$sip_list" ]]; then
+        log_info "Preserving source IPs (sendThrough): ${sip_list}."
     fi
 }
 

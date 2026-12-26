@@ -52,16 +52,24 @@ singbox_install() {
 WM_RULESET_DIR="${WM_STATE_DIR}/rulesets"
 WM_RULESET_MAX_AGE=$(( 7 * 86400 ))
 _singbox_geosite_url() {
-    printf 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-%s.srs' "$1"
+    printf '%s/geosite-%s.srs' "$WM_IRAN_RULES_SRS_BASE" "$1"
+}
+_singbox_geosite_fallback_url() {
+    printf '%s/geosite-%s.srs' "$WM_SAGERNET_GEOSITE_BASE" "$1"
+}
+_singbox_geoip_url() {
+    printf '%s/%s.srs' "$WM_IRAN_RULES_SRS_BASE" "$1"
 }
 
-# Download a geosite rule-set if missing or stale. Never removes a usable file.
+# Download a geosite rule-set if missing or stale. Tries Iran-v2ray-rules first,
+# then SagerNet/sing-geosite for categories not published by Iran-v2ray-rules.
+# Never removes a usable file.
 singbox_fetch_ruleset() {
     # NOTE: declare first, then assign. A single `local a=$1 b=${a}` expands every
     # value before any assignment happens, so under `set -u` (which the CLI enables)
     # the second one aborts the function with "unbound variable" — silently turning
     # every rule-set download into a failure.
-    local name dest age tmp
+    local name dest age tmp url
     name="$1"
     dest="${WM_RULESET_DIR}/geosite-${name}.srs"
     mkdir -p "$WM_RULESET_DIR"
@@ -70,12 +78,33 @@ singbox_fetch_ruleset() {
         (( age < WM_RULESET_MAX_AGE )) && return 0
     fi
     tmp="$(mktemp)"
-    if curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp" "$(_singbox_geosite_url "$name")" \
+    for url in "$(_singbox_geosite_url "$name")" "$(_singbox_geosite_fallback_url "$name")"; do
+        if curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp" "$url" \
+           && [[ -s "$tmp" ]] && install -m 644 "$tmp" "$dest"; then
+            rm -f "$tmp"; return 0
+        fi
+    done
+    rm -f "$tmp"
+    # keep whatever we already had; only report failure when there is nothing
+    [[ -s "$dest" ]]
+}
+
+# Download a geoip rule-set from Iran-v2ray-rules if missing or stale.
+singbox_fetch_geoip_ruleset() {
+    local name dest age tmp
+    name="$1"
+    dest="${WM_RULESET_DIR}/geoip-${name}.srs"
+    mkdir -p "$WM_RULESET_DIR"
+    if [[ -s "$dest" ]]; then
+        age=$(( $(date +%s) - $(stat -c %Y "$dest" 2>/dev/null || echo 0) ))
+        (( age < WM_RULESET_MAX_AGE )) && return 0
+    fi
+    tmp="$(mktemp)"
+    if curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp" "$(_singbox_geoip_url "$name")" \
        && [[ -s "$tmp" ]] && install -m 644 "$tmp" "$dest"; then
         rm -f "$tmp"; return 0
     fi
     rm -f "$tmp"
-    # keep whatever we already had; only report failure when there is nothing
     [[ -s "$dest" ]]
 }
 
@@ -94,16 +123,29 @@ singbox_available_rulesets() {
     done
 }
 
+singbox_available_geoip_rulesets() {
+    local n f
+    for n in "$@"; do
+        [[ -z "$n" ]] && continue
+        singbox_fetch_geoip_ruleset "$n" || true
+        f="${WM_RULESET_DIR}/geoip-${n}.srs"
+        if [[ -s "$f" ]]; then printf '%s\n' "$n"
+        else log_warn "geoip '${n}' is unavailable; its IP set will not be matched."; fi
+    done
+}
+
 # --- generate the sing-box config from the enabled providers -------------
 singbox_write_config() {
     ensure_dirs
-    local geosf domsf priof id cat
-    geosf="$(mktemp)"; domsf="$(mktemp)"; priof="$(mktemp)"
+    local geosf geoipf dgeosf dgeoipf domsf priof id cat gip
+    geosf="$(mktemp)"; geoipf="$(mktemp)"; dgeosf="$(mktemp)"; dgeoipf="$(mktemp)"; domsf="$(mktemp)"; priof="$(mktemp)"
     while read -r id; do
         [[ -z "$id" ]] && continue
         [[ -f "$WM_PROVIDERS_DIR/${id}.conf" ]] || continue
         cat="$(prov_field "$id" category)"
         [[ -n "$cat" ]] && printf '%s\n' "$cat" >>"$geosf"
+        gip="$(prov_field "$id" geoip)"
+        [[ -n "$gip" ]] && printf '%s\n' "${gip//,/ }" | tr ' ' '\n' >>"$geoipf"
         # split the space-separated domain list into one-per-line (shell-agnostic).
         # priority=1 providers are matched ahead of the always-direct carve-outs
         # below (that is the only way to route e.g. music.youtube.com while the
@@ -115,20 +157,53 @@ singbox_write_config() {
         fi
     done < <(grep -vE '^[[:space:]]*(#|$)' "$WM_ENABLED_FILE" 2>/dev/null)
 
-    # keep only the categories we have a local rule-set for (see above)
-    local avail; avail="$(singbox_available_rulesets $(grep -vE '^[[:space:]]*$' "$geosf" | sort -u))"
-    printf '%s\n' "$avail" >"$geosf"
+    # Extra manual rule-sets from manager.conf (space or comma separated)
+    local _cfg
+    _cfg="$(conf_get warp_geosite "")";   [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$geosf"
+    _cfg="$(conf_get warp_geoip "")";     [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$geoipf"
+    _cfg="$(conf_get direct_geosite "")"; [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$dgeosf"
+    _cfg="$(conf_get direct_geoip "")";   [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$dgeoipf"
 
-    local geos_json doms_json prio_json
+    # keep only the categories we have a local rule-set for (see above)
+    local avail
+    avail="$(singbox_available_rulesets $(grep -vE '^[[:space:]]*$' "$geosf" | sort -u))"
+    printf '%s\n' "$avail" >"$geosf"
+    avail="$(singbox_available_geoip_rulesets $(grep -vE '^[[:space:]]*$' "$geoipf" | sort -u))"
+    printf '%s\n' "$avail" >"$geoipf"
+    avail="$(singbox_available_rulesets $(grep -vE '^[[:space:]]*$' "$dgeosf" | sort -u))"
+    printf '%s\n' "$avail" >"$dgeosf"
+    avail="$(singbox_available_geoip_rulesets $(grep -vE '^[[:space:]]*$' "$dgeoipf" | sort -u))"
+    printf '%s\n' "$avail" >"$dgeoipf"
+
+    local geos_json geoip_json dgeos_json dgeoip_json doms_json prio_json
     geos_json="$(grep -vE '^[[:space:]]*$' "$geosf" | sort -u | jq -R . | jq -s .)"
+    geoip_json="$(grep -vE '^[[:space:]]*$' "$geoipf" | sort -u | jq -R . | jq -s .)"
+    dgeos_json="$(grep -vE '^[[:space:]]*$' "$dgeosf" | sort -u | jq -R . | jq -s .)"
+    dgeoip_json="$(grep -vE '^[[:space:]]*$' "$dgeoipf" | sort -u | jq -R . | jq -s .)"
     doms_json="$(grep -vE '^[[:space:]]*$' "$domsf" | sort -u | jq -R . | jq -s .)"
     prio_json="$(grep -vE '^[[:space:]]*$' "$priof" | sort -u | jq -R . | jq -s .)"
     [[ -z "$geos_json" ]] && geos_json='[]'
+    [[ -z "$geoip_json" ]] && geoip_json='[]'
+    [[ -z "$dgeos_json" ]] && dgeos_json='[]'
+    [[ -z "$dgeoip_json" ]] && dgeoip_json='[]'
     [[ -z "$doms_json" ]] && doms_json='[]'
     [[ -z "$prio_json" ]] && prio_json='[]'
-    local ng nd; ng=$(grep -vcE '^[[:space:]]*$' "$geosf"); nd=$(grep -vcE '^[[:space:]]*$' "$domsf")
+    local ng nd
+    ng=$(( $(grep -vcE '^[[:space:]]*$' "$geosf") + $(grep -vcE '^[[:space:]]*$' "$geoipf") + $(grep -vcE '^[[:space:]]*$' "$dgeosf") + $(grep -vcE '^[[:space:]]*$' "$dgeoipf") ))
+    nd=$(grep -vcE '^[[:space:]]*$' "$domsf")
     nd=$(( nd + $(grep -vcE '^[[:space:]]*$' "$priof") ))
-    rm -f "$geosf" "$domsf" "$priof"
+    rm -f "$geosf" "$geoipf" "$dgeosf" "$dgeoipf" "$domsf" "$priof"
+
+    # Multi-IP source-address (sendThrough) preservation
+    local sips_json='[]'
+    if command -v wm_source_ip_entries >/dev/null 2>&1; then
+        sips_json="$(wm_source_ip_entries | jq -R -s '
+            split("\n")
+            | map(select(length > 0) | split(" "))
+            | map({ ip: .[0], port: (.[1] | tonumber), tag: .[2] })
+        ')"
+        [[ -z "$sips_json" ]] && sips_json='[]'
+    fi
 
     # A tproxy inbound handles both TCP and UDP (QUIC), so sing-box can sniff the
     # SNI out of QUIC ClientHello too and route apps (not just browsers) via WARP.
@@ -176,6 +251,10 @@ singbox_write_config() {
 
     jq -n \
         --argjson geos "$geos_json" \
+        --argjson geoips "$geoip_json" \
+        --argjson dgeos "$dgeos_json" \
+        --argjson dgeoips "$dgeoip_json" \
+        --argjson sips "$sips_json" \
         --argjson domains "$doms_json" \
         --argjson prio "$prio_json" \
         --argjson has_v6 "$has_v6" \
@@ -193,27 +272,43 @@ singbox_write_config() {
         --arg port "$WM_SINGBOX_PORT" \
         --arg warpmark "$WM_MARK_WARP" \
         --arg dirmark "$WM_MARK_DIRECT" '
+    def direct_rules($rule):
+      if ($sips | length) > 0 then
+        ($sips | map($rule + { inbound: [("tproxy4-" + .tag)], outbound: ("direct-" + .tag) }))
+        + [ $rule + { outbound: "direct" } ]
+      else
+        [ $rule + { outbound: "direct" } ]
+      end;
     {
       log: { level: "warn", timestamp: true },
       inbounds: (
         [ ( { type:"tproxy", tag:"tproxy4", listen:"127.0.0.1", listen_port:($port|tonumber),
               sniff:true, sniff_override_destination:false }
             + ( if $net then {network:$net} else {} end ) ) ]
+        + ( $sips | map(
+            { type:"tproxy", tag:("tproxy4-" + .tag), listen:"127.0.0.1", listen_port:.port,
+              sniff:true, sniff_override_destination:false }
+            + ( if $net then {network:$net} else {} end ) ) )
         + ( if $has_v6 then
               [ ( { type:"tproxy", tag:"tproxy6", listen:"::1", listen_port:($port|tonumber),
                     sniff:true, sniff_override_destination:false }
                   + ( if $net then {network:$net} else {} end ) ) ]
             else [] end )
       ),
-      outbounds: [
-        # In degraded mode the "warp" outbound is a plain direct one: the tunnel is
-        # down, so marking would only send the traffic into a black hole.
-        ( if $warpmode == "warp"
-          then { type:"direct", tag:"warp", routing_mark:($warpmark|tonumber) }
-          else { type:"direct", tag:"warp", routing_mark:($dirmark|tonumber) } end ),
-        { type:"direct", tag:"direct", routing_mark:($dirmark|tonumber) },
-        { type:"block",  tag:"block" }
-      ],
+      outbounds: (
+        [
+          # In degraded mode the "warp" outbound is a plain direct one: the tunnel is
+          # down, so marking would only send the traffic into a black hole.
+          ( if $warpmode == "warp"
+            then { type:"direct", tag:"warp", routing_mark:($warpmark|tonumber) }
+            else { type:"direct", tag:"warp", routing_mark:($dirmark|tonumber) } end ),
+          { type:"direct", tag:"direct", routing_mark:($dirmark|tonumber) },
+          { type:"block",  tag:"block" }
+        ]
+        + ( $sips | map(
+            { type:"direct", tag:("direct-" + .tag), routing_mark:($dirmark|tonumber),
+              inet4_bind_address:.ip } ) )
+      ),
       route: {
         rules: (
           # Carve-outs that always stay direct, placed first so they win over the
@@ -242,12 +337,13 @@ singbox_write_config() {
           # Apple Music routing) and "www.google.com" (the Gemini app talks to it, and
           # routing is per-domain — point clients at gstatic.com/generate_204 for a
           # WARP-independent ping).
-          [ { domain_suffix: [".gstatic.com",".msftconnecttest.com",".msftncsi.com"], outbound:"direct" },
-            { domain: ["clients3.google.com","clients4.google.com",
-                       "gstatic.com","www.gstatic.com","connectivitycheck.gstatic.com",
-                       "www.apple.com","captive.apple.com",
-                       "msftconnecttest.com","www.msftconnecttest.com","msftncsi.com","www.msftncsi.com",
-                       "detectportal.firefox.com","www.cloudflare.com"], outbound:"direct" } ]
+          direct_rules({ domain_suffix: [".gstatic.com",".msftconnecttest.com",".msftncsi.com"] })
+          +
+          direct_rules({ domain: ["clients3.google.com","clients4.google.com",
+                                  "gstatic.com","www.gstatic.com","connectivitycheck.gstatic.com",
+                                  "www.apple.com","captive.apple.com",
+                                  "msftconnecttest.com","www.msftconnecttest.com","msftncsi.com","www.msftncsi.com",
+                                  "detectportal.firefox.com","www.cloudflare.com"] })
           +
           # 2) The small hand-verified ad list, before the media carve-outs below.
           # This is the only position from which a ".youtube.com" ad host can be
@@ -273,9 +369,15 @@ singbox_write_config() {
           +
           # 5) Media carve-outs: keep YouTube video off the tunnel. Routing only —
           # ad domains under these names were already handled at step 3.
-          [ { domain_suffix: [".youtube.com",".googlevideo.com",".ytimg.com",".ggpht.com"], outbound:"direct" },
-            { domain: ["youtube.com","youtu.be","googlevideo.com","ytimg.com",
-                       "youtubei.googleapis.com"], outbound:"direct" } ]
+          direct_rules({ domain_suffix: [".youtube.com",".googlevideo.com",".ytimg.com",".ggpht.com"] })
+          +
+          direct_rules({ domain: ["youtube.com","youtu.be","googlevideo.com","ytimg.com",
+                                  "youtubei.googleapis.com"] })
+          +
+          # 5b) Explicit direct geosite/geoip rules from manager.conf (e.g. direct_geosite=ir, direct_geoip=ir)
+          ( if ($dgeos|length)   > 0 then direct_rules({ rule_set: ($dgeos|map("geosite-"+.)) }) else [] end )
+          +
+          ( if ($dgeoips|length) > 0 then direct_rules({ rule_set: ($dgeoips|map("geoip-"+.)) }) else [] end )
           +
           # Block QUIC (UDP) of the SELECTED services, so the app falls back to TCP —
           # which we route through WARP reliably. QUIC-over-WARP is flaky (UDP through
@@ -285,11 +387,15 @@ singbox_write_config() {
           ( if $net then [] else
             ( if ($geos|length)    > 0 then [ { network:"udp", rule_set: ($geos|map("geosite-"+.)), outbound:"block" } ] else [] end )
             +
+            ( if ($geoips|length)  > 0 then [ { network:"udp", rule_set: ($geoips|map("geoip-"+.)), outbound:"block" } ] else [] end )
+            +
             ( if ($domains|length) > 0 then [ { network:"udp", domain: $domains, outbound:"block" },
                                               { network:"udp", domain_suffix: ($domains|map("."+.)), outbound:"block" } ] else [] end )
             end )
           +
           ( if ($geos|length)    > 0 then [ { rule_set: ($geos|map("geosite-"+.)), outbound:"warp" } ] else [] end )
+          +
+          ( if ($geoips|length)  > 0 then [ { rule_set: ($geoips|map("geoip-"+.)), outbound:"warp" } ] else [] end )
           +
           ( if ($domains|length) > 0 then [ { domain: $domains, outbound:"warp" },
                                             { domain_suffix: ($domains|map("."+.)), outbound:"warp" } ] else [] end )
@@ -307,8 +413,7 @@ singbox_write_config() {
           # after everything that decides routing. The early list at step 2 needs no
           # runtime allow: the same domains are subtracted from it at build time.
           ( if $ads and ($allow|length) > 0
-            then [ { domain: $allow, outbound:"direct" },
-                   { domain_suffix: ($allow|map("."+.)), outbound:"direct" } ]
+            then direct_rules({ domain: $allow }) + direct_rules({ domain_suffix: ($allow|map("."+.) ) })
             else [] end )
           +
           # 8) The bulk ad lists, after every routing rule: a service the user chose
@@ -319,12 +424,21 @@ singbox_write_config() {
           ( if $ads and $adsgeosite != ""
             then [ { rule_set: ["geosite-"+$adsgeosite], outbound:"block" } ]
             else [] end )
+          +
+          # 9) Multi-IP fallback: keep remaining direct traffic bound to its original source IP.
+          ( if ($sips|length) > 0
+            then ($sips | map({ inbound: [("tproxy4-" + .tag)], outbound: ("direct-" + .tag) }))
+            else [] end )
         ),
         # All rule-sets are local files: sing-box never reaches out to GitHub while
         # it is on the traffic path (see singbox_fetch_ruleset).
-        rule_set: ( ( $geos | map({
+        rule_set: ( ( ($geos + $dgeos) | unique | map({
           tag:("geosite-"+.), type:"local", format:"binary",
           path:($rsdir + "/geosite-" + . + ".srs")
+        }) )
+        + ( ($geoips + $dgeoips) | unique | map({
+          tag:("geoip-"+.), type:"local", format:"binary",
+          path:($rsdir + "/geoip-" + . + ".srs")
         }) )
         + ( if $ads
             then [ # locally built from the enabled uBlock filter lists
