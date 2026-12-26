@@ -83,7 +83,13 @@ becomes unhealthy, a fail-open watchdog removes the redirect so traffic keeps fl
 
 - **100+ built-in providers** across AI, streaming, social, gaming, developer and cloud —
   plus your own custom domains
+- **GeoSite & GeoIP rule-sets** powered by [FDeghy/Iran-v2ray-rules](https://github.com/FDeghy/Iran-v2ray-rules)
+  (with automatic fallback to `SagerNet/sing-geosite` for other categories)
 - **Domain-based routing** via TLS SNI and QUIC ClientHello, with full HTTP/3 support
+- **Multi-IP `sendThrough` preservation** — keeps each Xray/panel outbound IP intact on
+  multi-IP servers automatically
+- **Disable WARP only** — run the Ad Blocker, `sing-box`, and `nftables` in direct mode
+  without starting `wg-quick@wgcf`
 - **Works with any stack** — Xray, Marzban, Marznode, Hiddify, OpenVPN, WireGuard, Outline
 - **Ad blocker** built on uBlock Origin's filter lists, with no DNS server or extra service
 - **Automatic IP health monitoring**, scheduled restarts and route refresh
@@ -91,6 +97,37 @@ becomes unhealthy, a fail-open watchdog removes the redirect so traffic keeps fl
 - **WARP+ license** support
 - **Fail-open protection** — a broken engine can never take your tunnel down
 - Pure Bash, no Docker, no DNS hijacking, no public listening ports
+
+---
+
+## Extra Configuration Options
+
+In `/etc/warp-manager/manager.conf`:
+
+```ini
+# GeoSite & GeoIP rule-sets (from FDeghy/Iran-v2ray-rules/release/srs)
+warp_geosite=sanctioned
+warp_geoip=openai telegram
+direct_geosite=ir category-ir
+direct_geoip=ir
+
+# Multi-IP sendThrough preservation (auto | on | off)
+preserve_source_ips=auto
+# Optional explicit IP list (overrides auto-detection)
+# source_ips=104.234.138.48 163.5.214.239 82.39.154.129
+
+# Keep WARP disabled while keeping sing-box / Ad Blocker active (1 | 0)
+warp_enabled=1
+```
+
+Provider files (`data/providers/*.conf`) also support a `geoip=` field alongside `category=` and `domains=`.
+
+To toggle **only WARP** from the CLI:
+
+```bash
+sudo warp-manager --disable-warp   # stop & disable WARP, keep Ad Blocker/direct routing on
+sudo warp-manager --enable-warp    # re-enable WARP
+```
 
 ---
 
