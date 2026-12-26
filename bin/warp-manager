@@ -369,19 +369,51 @@ menu_custom_domains() {
     while true; do
         banner
         printf '\n %sCustom Domains%s\n\n' "$C_BOLD$C_PRIMARY" "$C_RESET"
-        if [[ -s "$WM_CUSTOM_FILE" ]] && grep -qvE '^[[:space:]]*(#|$)' "$WM_CUSTOM_FILE"; then
-            grep -nvE '^[[:space:]]*(#|$)' "$WM_CUSTOM_FILE" | sed 's/^/   /'
+        local -a items=()
+        mapfile -t items < <(grep -vE '^[[:space:]]*(#|$)' "$WM_CUSTOM_FILE" 2>/dev/null)
+        if (( ${#items[@]} > 0 )); then
+            local i
+            for (( i = 0; i < ${#items[@]}; i++ )); do
+                printf '   %s%d%s  %s\n' "$C_PRIMARY" "$(( i + 1 ))" "$C_RESET" "${items[$i]}"
+            done
         else
             printf '   %s(none)%s\n' "$C_DIM" "$C_RESET"
         fi
-        printf '\n %s+%s add   %s-%s remove   %s0%s back & apply\n\n' \
-            "$C_PRIMARY" "$C_RESET" "$C_PRIMARY" "$C_RESET" "$C_PRIMARY" "$C_RESET"
+        printf '\n %s+%s add   %s-%s remove (name or #)   %sc%s clear   %s0%s back & apply\n\n' \
+            "$C_PRIMARY" "$C_RESET" "$C_PRIMARY" "$C_RESET" "$C_PRIMARY" "$C_RESET" "$C_PRIMARY" "$C_RESET"
         read -rp " > " ch
         case "$ch" in
             0|"") apply_pretty; return ;;
-            +)  read -rp " Domain: " d; [[ -n "$d" ]] && echo "$d" >>"$WM_CUSTOM_FILE" ;;
-            -)  read -rp " Domain to remove: " d
-                [[ -n "$d" ]] && { grep -vxF "$d" "$WM_CUSTOM_FILE" >"${WM_CUSTOM_FILE}.t" 2>/dev/null; mv -f "${WM_CUSTOM_FILE}.t" "$WM_CUSTOM_FILE"; } ;;
+            +|+\ *)
+                local raw="${ch#+}"
+                raw="${raw# }"
+                [[ -z "$raw" ]] && read -rp " Domain(s): " raw
+                local tok
+                for tok in ${raw//,/ }; do
+                    [[ -z "$tok" ]] && continue
+                    grep -qxF "$tok" "$WM_CUSTOM_FILE" 2>/dev/null || echo "$tok" >>"$WM_CUSTOM_FILE"
+                done ;;
+            -|-\ *)
+                local raw="${ch#-}"
+                raw="${raw# }"
+                [[ -z "$raw" ]] && read -rp " Domain or number to remove: " raw
+                if [[ -n "$raw" ]]; then
+                    local -a keep=()
+                    local i idx_rm=-1
+                    [[ "$raw" =~ ^[0-9]+$ ]] && idx_rm=$(( raw - 1 ))
+                    for (( i = 0; i < ${#items[@]}; i++ )); do
+                        if [[ "$i" -ne "$idx_rm" && "${items[$i]}" != "$raw" ]]; then
+                            keep+=("${items[$i]}")
+                        fi
+                    done
+                    if (( ${#keep[@]} > 0 )); then
+                        printf '%s\n' "${keep[@]}" >"$WM_CUSTOM_FILE"
+                    else
+                        : >"$WM_CUSTOM_FILE"
+                    fi
+                fi ;;
+            c|C)
+                : >"$WM_CUSTOM_FILE" ;;
         esac
     done
 }
