@@ -492,6 +492,24 @@ is "geoip URL points to Iran-v2ray-rules" \
    "https://raw.githubusercontent.com/FDeghy/Iran-v2ray-rules/release/srs/ir.srs" \
    "$(_singbox_geoip_url ir)"
 
+# Auto-detection must ignore private/tunnel/docker IPv4 addresses
+conf_set source_ips ""
+ip() {
+    cat <<'IPOUT'
+2: eth0    inet 104.234.138.48/24 brd 104.234.138.255 scope global eth0
+2: eth0    inet 163.5.214.239/24 brd 163.5.214.239 scope global eth0
+2: eth0    inet 82.39.154.129/24 brd 82.39.154.129 scope global eth0
+11: nt-t1  inet 10.77.0.2/30 brd 10.77.0.3 scope global nt-t1
+14: docker0 inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
+15: lan0   inet 192.168.1.5/24 brd 192.168.1.255 scope global lan0
+16: cgnat0 inet 100.64.0.2/32 scope global cgnat0
+IPOUT
+}
+is "wm_source_ips ignores private/docker/tunnel IPs" \
+   "104.234.138.48 163.5.214.239 82.39.154.129" \
+   "$(wm_source_ips | tr '\n' ' ' | xargs)"
+unset -f ip
+
 # Test geoip/direct_geosite/direct_geoip + multi-IP sendThrough
 conf_set source_ips "104.234.138.48 163.5.214.239 82.39.154.129"
 conf_set preserve_source_ips auto
