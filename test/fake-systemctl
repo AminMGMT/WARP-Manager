@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Just enough of systemctl for test/e2e.sh inside a container without systemd:
+# runs ExecStart in the background, then ExecStartPost; stop runs ExecStopPost.
+# It does not supervise or restart anything, and timers never fire.
+U=/etc/systemd/system R=/run/fake-systemd; mkdir -p "$R"
+cmd="${1:-}"; shift
+now=0; units=()
+for a in "$@"; do case "$a" in --now) now=1 ;; -*) ;; *) units+=("$a") ;; esac; done
+
+key()   { sed -n "s/^$2=//p" "$U/$1"; }
+alive() { [[ -f "$R/$1.pid" ]] && kill -0 "$(cat "$R/$1.pid")" 2>/dev/null \
+          && [[ "$(awk '{print $3}' "/proc/$(cat "$R/$1.pid")/stat")" != Z ]]; }
+start() {
+    [[ "$1" == *.timer ]] && return 0
+    [[ -f "$U/$1" ]] || return 1
+    alive "$1" && return 0
+    # shellcheck disable=SC2046  # 9>&-: systemd would not pass our lock on either
+    setsid $(key "$1" ExecStart) >>"$R/$1.log" 2>&1 9>&- &
+    echo $! >"$R/$1.pid"
+    local post; post="$(key "$1" ExecStartPost)"
+    [[ -z "$post" ]] || $post 9>&- || { stop "$1"; return 1; }
+}
+stop() {
+    if alive "$1"; then
+        local p; p="$(cat "$R/$1.pid")"
+        kill "$p"; for _ in 1 2 3 4 5 6; do alive "$1" || break; sleep 0.5; done
+        alive "$1" && kill -9 "$p"
+    fi
+    rm -f "$R/$1.pid"
+    [[ -f "$U/$1" ]] || return 0
+    local post; post="$(key "$1" ExecStopPost)"
+    [[ -z "$post" ]] || $post
+}
+
+for u in "${units[@]:-}"; do
+    case "$cmd" in
+        start)     start "$u" || exit 1 ;;
+        stop)      stop "$u" ;;
+        restart)   stop "$u"; start "$u" || exit 1 ;;
+        enable)    (( now )) && { start "$u" || exit 1; } ;;
+        disable)   (( now )) && stop "$u" ;;
+        is-active) alive "$u" || exit 3 ;;
+    esac
+done
+exit 0

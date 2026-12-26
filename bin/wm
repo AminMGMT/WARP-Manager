@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# WARP Manager 2 - send only the services that need it through Cloudflare WARP.
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+WM_ROOT="${WM_ROOT:-$(dirname "$(dirname "$SELF")")}"
+for lib in env catalog accounts engine redirect health svctest gemini dns preset system menu; do
+    # shellcheck source=/dev/null
+    source "$WM_ROOT/lib/$lib.sh"
+done
+
+usage() {
+    cat <<'EOF'
+Usage: wm [command]           (no command opens the menu)
+
+  status                      engine, redirect and account health
+  apply                       rebuild the config and restart (old one kept if invalid)
+  service on|off <id>         select or deselect a service
+  service list                selected services and their route
+  route <id> auto|warp|direct how a selected service is routed
+  domain add|del <domain>     your own domains
+  test [<id|domain>]          compare direct and WARP
+  test --apply                also move services that work directly off WARP
+  gemini                      does Gemini open directly and through each account?
+  gemini find                 search for a WARP exit that opens Gemini
+  dns [address...]            which DNS servers answer for Gemini, and does it open
+  rotate                      switch to the next working WARP account
+  account list|add|remove N|import FILE
+  license <key>               WARP+ key
+  preset export [--no-license] | preset import <code|file>
+  uninstall
+EOF
+}
+
+# changes to the selection take effect on "apply"
+hint_apply() { log_info "Saved. Run 'wm apply' to use it."; }
+
+case "${1:-}" in
+    "")       menu_main ;;
+    status)   require_root; status_show ;;
+    apply)    engine_apply ;;
+    service)
+        case "${2:-}" in
+            on)   require_root; service_enable "${3:-}" || die "Unknown service: ${3:-}"; hint_apply ;;
+            off)  require_root; service_disable "${3:-}"; hint_apply ;;
+            list) for id in $(services_selected); do printf '%-20s %s\n' "$id" "$(route_mode "$id")"; done ;;
+            *)    usage; exit 1 ;;
+        esac ;;
+    route)
+        require_root
+        [[ "${3:-}" =~ ^(auto|warp|direct)$ ]] && provider_file "${2:-}" >/dev/null || die "Usage: wm route <id> auto|warp|direct"
+        route_set "$2" "$3"; hint_apply ;;
+    domain)
+        require_root
+        case "${2:-}" in
+            add) domain_add "${3:-}" && hint_apply ;;
+            del) domain_del "${3:-}"; hint_apply ;;
+            *)   custom_domains ;;
+        esac ;;
+    test)
+        require_root
+        case "${2:-}" in
+            "")      test_all ;;
+            --apply) test_all apply ;;
+            *)       test_one "$2" ;;
+        esac ;;
+    gemini)
+        case "${2:-}" in
+            "")   gemini_report ;;
+            find) gemini_find ;;
+            *)    usage; exit 1 ;;
+        esac ;;
+    dns)      shift; dns_check "$@" ;;
+    rotate)   warp_rotate ;;
+    account)
+        require_root
+        case "${2:-list}" in
+            list)   for n in $(account_ids); do echo "account $n"; done ;;
+            add)    n="$(account_next_free)" || die "All slots are in use."; account_register "$n" && engine_apply ;;
+            remove) account_remove "${3:-}" && engine_apply ;;
+            import) account_import "${3:-}" && engine_apply ;;
+            *)      usage; exit 1 ;;
+        esac ;;
+    license)  require_root; account_license "${2:-}" && engine_apply ;;
+    preset)
+        require_root
+        case "${2:-}" in
+            export) if [[ "${3:-}" == --no-license ]]; then preset_export nolicense; else preset_export; fi ;;
+            import) preset_import "${3:-}" && hint_apply ;;
+            *)      usage; exit 1 ;;
+        esac ;;
+    uninstall) uninstall_all ;;
+    hook)
+        case "${2:-}" in up) hook_up ;; down) hook_down ;; *) exit 1 ;; esac ;;
+    health)   health_run ;;
+    daily)    daily_run ;;
+    help|-h|--help) usage ;;
+    *)        usage >&2; die "Unknown command: $1" ;;
+esac
