@@ -164,6 +164,16 @@ singbox_write_config() {
     _cfg="$(conf_get direct_geosite "")"; [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$dgeosf"
     _cfg="$(conf_get direct_geoip "")";   [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$dgeoipf"
 
+    # Optional per-domain / per-geosite custom DNS resolution (sing-box dns block).
+    # Off by default; only activates when dns_server AND at least one domain/geosite are set.
+    local dns_server dns_detour dnsgeosf dnsdomsf
+    dns_server="$(conf_get dns_server "")"
+    dns_detour="$(conf_get dns_detour direct)"
+    [[ "$dns_detour" == "warp" ]] || dns_detour="direct"
+    dnsgeosf="$(mktemp)"; dnsdomsf="$(mktemp)"
+    _cfg="$(conf_get dns_geosite "")"; [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$dnsgeosf"
+    _cfg="$(conf_get dns_domains "")"; [[ -n "$_cfg" ]] && printf '%s\n' "${_cfg//,/ }" | tr ' ' '\n' >>"$dnsdomsf"
+
     # keep only the categories we have a local rule-set for (see above)
     local avail
     avail="$(singbox_available_rulesets $(grep -vE '^[[:space:]]*$' "$geosf" | sort -u))"
@@ -174,25 +184,43 @@ singbox_write_config() {
     printf '%s\n' "$avail" >"$dgeosf"
     avail="$(singbox_available_geoip_rulesets $(grep -vE '^[[:space:]]*$' "$dgeoipf" | sort -u))"
     printf '%s\n' "$avail" >"$dgeoipf"
+    if [[ -n "$dns_server" ]]; then
+        avail="$(singbox_available_rulesets $(grep -vE '^[[:space:]]*$' "$dnsgeosf" | sort -u))"
+        printf '%s\n' "$avail" >"$dnsgeosf"
+    else
+        : >"$dnsgeosf"
+    fi
 
-    local geos_json geoip_json dgeos_json dgeoip_json doms_json prio_json
+    local geos_json geoip_json dgeos_json dgeoip_json dnsgeos_json dnsdoms_json doms_json prio_json
     geos_json="$(grep -vE '^[[:space:]]*$' "$geosf" | sort -u | jq -R . | jq -s .)"
     geoip_json="$(grep -vE '^[[:space:]]*$' "$geoipf" | sort -u | jq -R . | jq -s .)"
     dgeos_json="$(grep -vE '^[[:space:]]*$' "$dgeosf" | sort -u | jq -R . | jq -s .)"
     dgeoip_json="$(grep -vE '^[[:space:]]*$' "$dgeoipf" | sort -u | jq -R . | jq -s .)"
+    dnsgeos_json="$(grep -vE '^[[:space:]]*$' "$dnsgeosf" | sort -u | jq -R . | jq -s .)"
+    dnsdoms_json="$(grep -vE '^[[:space:]]*$' "$dnsdomsf" | sort -u | jq -R . | jq -s .)"
     doms_json="$(grep -vE '^[[:space:]]*$' "$domsf" | sort -u | jq -R . | jq -s .)"
     prio_json="$(grep -vE '^[[:space:]]*$' "$priof" | sort -u | jq -R . | jq -s .)"
     [[ -z "$geos_json" ]] && geos_json='[]'
     [[ -z "$geoip_json" ]] && geoip_json='[]'
     [[ -z "$dgeos_json" ]] && dgeos_json='[]'
     [[ -z "$dgeoip_json" ]] && dgeoip_json='[]'
+    [[ -z "$dnsgeos_json" ]] && dnsgeos_json='[]'
+    [[ -z "$dnsdoms_json" ]] && dnsdoms_json='[]'
     [[ -z "$doms_json" ]] && doms_json='[]'
     [[ -z "$prio_json" ]] && prio_json='[]'
+    local dns_active=false
+    if [[ -n "$dns_server" ]] && { [[ "$dnsgeos_json" != "[]" ]] || [[ "$dnsdoms_json" != "[]" ]]; }; then
+        dns_active=true
+    else
+        dnsgeos_json='[]'
+        dnsdoms_json='[]'
+    fi
     local ng nd
     ng=$(( $(grep -vcE '^[[:space:]]*$' "$geosf") + $(grep -vcE '^[[:space:]]*$' "$geoipf") + $(grep -vcE '^[[:space:]]*$' "$dgeosf") + $(grep -vcE '^[[:space:]]*$' "$dgeoipf") ))
+    [[ "$dns_active" == true ]] && ng=$(( ng + $(grep -vcE '^[[:space:]]*$' "$dnsgeosf") ))
     nd=$(grep -vcE '^[[:space:]]*$' "$domsf")
     nd=$(( nd + $(grep -vcE '^[[:space:]]*$' "$priof") ))
-    rm -f "$geosf" "$geoipf" "$dgeosf" "$dgeoipf" "$domsf" "$priof"
+    rm -f "$geosf" "$geoipf" "$dgeosf" "$dgeoipf" "$dnsgeosf" "$dnsdomsf" "$domsf" "$priof"
 
     # Multi-IP source-address (sendThrough) preservation
     local sips_json='[]'
@@ -254,6 +282,11 @@ singbox_write_config() {
         --argjson geoips "$geoip_json" \
         --argjson dgeos "$dgeos_json" \
         --argjson dgeoips "$dgeoip_json" \
+        --argjson dnsactive "$dns_active" \
+        --arg dnsserver "$dns_server" \
+        --arg dnsdetour "$dns_detour" \
+        --argjson dnsgeos "$dnsgeos_json" \
+        --argjson dnsdoms "$dnsdoms_json" \
         --argjson sips "$sips_json" \
         --argjson domains "$doms_json" \
         --argjson prio "$prio_json" \
@@ -279,19 +312,19 @@ singbox_write_config() {
       else
         [ $rule + { outbound: "direct" } ]
       end;
-    {
+    ( {
       log: { level: "warn", timestamp: true },
       inbounds: (
         [ ( { type:"tproxy", tag:"tproxy4", listen:"127.0.0.1", listen_port:($port|tonumber),
-              sniff:true, sniff_override_destination:false }
+              sniff:true, sniff_override_destination:$dnsactive }
             + ( if $net then {network:$net} else {} end ) ) ]
         + ( $sips | map(
             { type:"tproxy", tag:("tproxy4-" + .tag), listen:"127.0.0.1", listen_port:.port,
-              sniff:true, sniff_override_destination:false }
+              sniff:true, sniff_override_destination:$dnsactive }
             + ( if $net then {network:$net} else {} end ) ) )
         + ( if $has_v6 then
               [ ( { type:"tproxy", tag:"tproxy6", listen:"::1", listen_port:($port|tonumber),
-                    sniff:true, sniff_override_destination:false }
+                    sniff:true, sniff_override_destination:$dnsactive }
                   + ( if $net then {network:$net} else {} end ) ) ]
             else [] end )
       ),
@@ -432,7 +465,7 @@ singbox_write_config() {
         ),
         # All rule-sets are local files: sing-box never reaches out to GitHub while
         # it is on the traffic path (see singbox_fetch_ruleset).
-        rule_set: ( ( ($geos + $dgeos) | unique | map({
+        rule_set: ( ( ($geos + $dgeos + $dnsgeos) | unique | map({
           tag:("geosite-"+.), type:"local", format:"binary",
           path:($rsdir + "/geosite-" + . + ".srs")
         }) )
@@ -455,7 +488,25 @@ singbox_write_config() {
             else [] end ) ),
         final: "direct"
       }
-    }' > "$WM_SINGBOX_CONF"
+    } + ( if $dnsactive then {
+      dns: {
+        servers: [
+          { tag:"custom-dns", address:$dnsserver, address_resolver:"local-dns", detour:$dnsdetour },
+          { tag:"local-dns", address:"local", detour:"direct" }
+        ],
+        rules: (
+          ( if ($dnsdoms|length) > 0
+            then [ { domain:$dnsdoms, server:"custom-dns" },
+                   { domain_suffix:($dnsdoms|map("."+.)), server:"custom-dns" } ]
+            else [] end )
+          +
+          ( if ($dnsgeos|length) > 0
+            then [ { rule_set:($dnsgeos|map("geosite-"+.)), server:"custom-dns" } ]
+            else [] end )
+        ),
+        final: "local-dns"
+      }
+    } else {} end ) )' > "$WM_SINGBOX_CONF"
     chmod 644 "$WM_SINGBOX_CONF"
     # remember which mode this config was written for, so the watchdog can rebuild
     # it when WARP comes back (or goes away) instead of leaving it stale
