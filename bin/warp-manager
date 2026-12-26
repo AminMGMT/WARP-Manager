@@ -335,7 +335,7 @@ engine_apply() {
     ipcheck_timer_setup                      # auto exit-IP health check (if enabled)
     autorestart_timer_setup                  # scheduled restart (if enabled)
     rm -f "$WM_WATCHDOG_STATE" 2>/dev/null   # fresh apply clears any fail-open state
-    warp_is_enabled && { warp_trace_ip >/dev/null 2>&1 || true; }   # warm the exit-IP cache for the header
+    if warp_is_enabled; then warp_trace_ip >/dev/null 2>&1 || true; fi   # warm the exit-IP cache for the header
 }
 
 apply_pretty() {
