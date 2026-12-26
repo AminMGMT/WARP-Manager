@@ -79,7 +79,7 @@ singbox_fetch_ruleset() {
     fi
     tmp="$(mktemp)"
     for url in "$(_singbox_geosite_url "$name")" "$(_singbox_geosite_fallback_url "$name")"; do
-        if curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp" "$url" \
+        if curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp" "$url" 2>/dev/null \
            && [[ -s "$tmp" ]] && install -m 644 "$tmp" "$dest"; then
             rm -f "$tmp"; return 0
         fi
@@ -100,7 +100,7 @@ singbox_fetch_geoip_ruleset() {
         (( age < WM_RULESET_MAX_AGE )) && return 0
     fi
     tmp="$(mktemp)"
-    if curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp" "$(_singbox_geoip_url "$name")" \
+    if curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp" "$(_singbox_geoip_url "$name")" 2>/dev/null \
        && [[ -s "$tmp" ]] && install -m 644 "$tmp" "$dest"; then
         rm -f "$tmp"; return 0
     fi
