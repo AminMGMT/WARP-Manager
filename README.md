@@ -24,7 +24,7 @@ Telegram: **@BlackProtocols**
 Ubuntu / Debian:
 
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/AminMGMT/WARP-Manager/main/setup.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ClassicDarkPack/WARP-Manager/main/setup.sh)"
 ```
 
 The installer downloads everything, prepares WARP, and opens the menu when it is done.
@@ -33,7 +33,7 @@ The installer downloads everything, prepares WARP, and opens the menu when it is
 <summary>Manual install</summary>
 
 ```bash
-git clone https://github.com/AminMGMT/WARP-Manager.git
+git clone https://github.com/ClassicDarkPack/WARP-Manager.git
 cd WARP-Manager
 sudo bash install.sh
 ```

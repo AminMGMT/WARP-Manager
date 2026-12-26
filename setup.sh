@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # WARP Manager - one-command online installer.
-#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/AminMGMT/WARP-Manager/main/setup.sh)"
+#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ClassicDarkPack/WARP-Manager/main/setup.sh)"
 set -euo pipefail
 
-REPO="AminMGMT/WARP-Manager"
+REPO="ClassicDarkPack/WARP-Manager"
 BRANCH="main"
 
 if [[ "$(id -u)" -ne 0 ]]; then

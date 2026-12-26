@@ -1080,7 +1080,7 @@ menu_warp() {
 # =========================================================================
 # Update — re-run the online installer (code only; config is preserved)
 # =========================================================================
-WM_UPDATE_URL="https://raw.githubusercontent.com/AminMGMT/WARP-Manager/main/setup.sh"
+WM_UPDATE_URL="https://raw.githubusercontent.com/ClassicDarkPack/WARP-Manager/main/setup.sh"
 
 action_update() {
     banner
