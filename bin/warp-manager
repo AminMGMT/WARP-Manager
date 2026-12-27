@@ -507,9 +507,8 @@ menu_geo_rules() {
     while true; do
         banner
         status_line
-        local pmode wstate
+        local pmode
         pmode="$(wm_preserve_source_ips_mode)"
-        if warp_is_enabled; then wstate="${C_GREEN}enabled${C_RESET}"; else wstate="${C_RED}disabled (direct mode)${C_RESET}"; fi
         printf '\n %sGeoIP / GeoSite Rules%s   %s(FDeghy/Iran-v2ray-rules)%s\n\n' \
             "$C_BOLD$C_PRIMARY" "$C_RESET" "$C_GRAY" "$C_RESET"
         printf '   %s1%s  Direct GeoSite   %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$(_geo_list_summary direct_geosite)"
@@ -517,8 +516,7 @@ menu_geo_rules() {
         printf '   %s3%s  WARP GeoSite     %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$(_geo_list_summary warp_geosite)"
         printf '   %s4%s  WARP GeoIP       %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$(_geo_list_summary warp_geoip)"
         printf '   %s5%s  Multi-IP Mode    %s%s%s\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$C_WHITE" "$pmode" "$C_RESET"
-        printf '   %s6%s  WARP Tunnel      %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$wstate"
-        printf '   %s7%s  Apply Now\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+        printf '   %s6%s  Apply Now\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         printf '   %s0%s  Back\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         read -rp $'\n > ' ch
         case "$ch" in
@@ -536,17 +534,6 @@ menu_geo_rules() {
                 engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET"
                 pause ;;
             6)
-                if warp_is_enabled; then
-                    warp_disable; warp_down
-                    systemctl disable --now "$WM_IPCHECK_TIMER" >/dev/null 2>&1 || true
-                else
-                    systemctl unmask "wg-quick@${WM_IFACE}" >/dev/null 2>&1 || true
-                    warp_enable
-                fi
-                printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
-                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET"
-                pause ;;
-            7)
                 printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
                 engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
                              || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
@@ -1221,6 +1208,8 @@ menu_warp() {
     while true; do
         banner
         status_line
+        local wstate
+        if warp_is_enabled; then wstate="${C_GREEN}enabled${C_RESET}"; else wstate="${C_RED}disabled (direct mode)${C_RESET}"; fi
         printf '   %s1%s  Choose Services\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         printf '   %s2%s  Custom Domains\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         printf '   %s3%s  White Lists\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
@@ -1230,6 +1219,7 @@ menu_warp() {
         printf '   %s7%s  WARP+ License\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         printf '   %s8%s  Status\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         printf '   %s9%s  Restart WARP\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+        printf '  %s10%s  WARP Tunnel   %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$wstate"
         printf '   %s0%s  Back\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         read -rp $'\n > ' ch
         case "$ch" in
@@ -1242,6 +1232,18 @@ menu_warp() {
             7) menu_license ;;
             8) action_status ;;
             9) action_restart_warp ;;
+            10)
+                if warp_is_enabled; then
+                    warp_disable; warp_down
+                    systemctl disable --now "$WM_IPCHECK_TIMER" >/dev/null 2>&1 || true
+                else
+                    systemctl unmask "wg-quick@${WM_IFACE}" >/dev/null 2>&1 || true
+                    warp_enable
+                fi
+                printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
+                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
+                             || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
+                pause ;;
             0|"") return ;;
         esac
     done
