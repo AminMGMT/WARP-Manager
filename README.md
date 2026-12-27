@@ -82,6 +82,10 @@ Perplexity, Copilot). An update keeps your services, own domains and settings.
 - **Meta apps:** selecting Instagram, Facebook, WhatsApp or Threads also sends
   Meta's own IP ranges through the server, for connections whose domain cannot
   be read.
+- **Instagram Music** (under Music) sends only Instagram's app API through the
+  server: photos, reels and media stay direct. It makes Meta's apps use TCP
+  instead of QUIC. Leave Instagram, Facebook, WhatsApp, Threads and All Meta
+  off, or everything Meta goes through the server again.
 - **IPv6:** Surfshark files carry IPv4 only. With such servers the server's and
   clients' IPv6 web connections are refused at the firewall, so apps use IPv4 at
   once.

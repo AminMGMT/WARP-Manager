@@ -56,9 +56,9 @@ services_selected() {
 
 # address ranges of a service that names one (network=<id>), for connections
 # whose domain cannot be read
-service_networks() {   # <id>
+service_networks() {   # <id> [field naming the list]
     local net line
-    net="$(prov_field "$1" network)"
+    net="$(prov_field "$1" "${2:-network}")"
     wm_is_id "$net" && [[ -f "$WM_ROOT/data/networks/$net.txt" ]] || return 0
     while read -r line; do
         [[ "$line" =~ ^[0-9a-fA-F.:]+/[0-9]{1,3}$ ]] && printf '%s\n' "$line"

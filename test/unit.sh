@@ -201,6 +201,22 @@ is "Instagram includes the Facebook servers its app uses" "exit" \
 is "no address rules without such a service" "0" "$(engine_config | jq '[.route.rules[] | select(has("ip_cidr"))] | length')"
 is "every listed range is well formed" "$(grep -vc '^#' "$WM_ROOT/data/networks/meta.txt")" "$(service_networks meta | grep -c /)"
 
+# music only: the app API through the server, media left direct
+is "Instagram Music is under Music" "1" "$(catalog_members Music | grep -cx instagram-music)"
+cp "$WM_ENABLED_FILE" "$SB/enabled.bak"; : >"$WM_ENABLED_FILE"; service_enable instagram-music; engine_config >"$SB/music.json"
+g() { jq -r "$1" "$SB/music.json"; }
+is "its API goes through the server" "exit" \
+   "$(g '.route.rules[] | select((.domain // []) | index("i.instagram.com")) | select(.outbound) | .outbound')"
+is "media hosts and Meta's addresses are not routed" "0" \
+   "$(g '[.route.rules[] | select(has("ip_cidr") or ((.domain // []) | index("fbcdn.net") or index("cdninstagram.com")))] | length')"
+r="$(redirect_rules 0)"
+is "QUIC to Meta is refused, to make the app use TCP" "1" "$(grep -c 'reject with icmp type port-unreachable' <<<"$r")"
+is "and is not redirected, from the server or its clients" "2" "$(grep -c '@tcponly4 udp dport 443 return' <<<"$r")"
+yes_ "for Meta's networks" grep -q 'set tcponly4 .*157\.240\.0\.0/16' <<<"$r"
+service_disable instagram-music
+is "nothing of this without it" "0" "$(redirect_rules 0 | grep -c -e noquic -e tcponly)"
+cp "$SB/enabled.bak" "$WM_ENABLED_FILE"
+
 # the firewall follows what the engine config says about IPv6
 cp "$SB/c.json" "$WM_ENGINE_CONF"; no_ "servers with IPv6: nothing to refuse" _ipv4_only_tunnel
 wg us-nyc "$K1" us-nyc.prod.surfshark.com:51820

@@ -51,10 +51,24 @@ forward_ifaces() {   # nft iifname patterns, one per line
     return 0
 }
 
+# Services whose apps must use TCP on some networks (tcp_only=<network>): only
+# there can the name of each connection be read, and the name decides its way.
+_tcp_only_ranges() {   # <4|6> -> "range,range"
+    local id
+    while read -r id; do service_networks "$id" tcp_only; done < <(services_selected) \
+        | awk -v six="$([[ "$1" == 6 ]] && echo 1 || echo 0)" 'index($0, ":") ? six == 1 : six == 0' \
+        | sort -u | paste -sd, -
+}
+
 # --- rules ----------------------------------------------------------------
 redirect_rules() {   # <1: redirect IPv6> [1: refuse IPv6 web] -> nft ruleset on stdout
     local v6="$1" refuse6="${2:-0}" m="$WM_DIVERT_MARK" p="$WM_TPROXY_PORT" engine pat
+    local tcp4 tcp6 skip=""
     engine="$(printf '0x%x' "$WM_ENGINE_MARK")"
+    tcp4="$(_tcp_only_ranges 4)"; tcp6="$(_tcp_only_ranges 6)"
+    # QUIC to those networks is neither redirected nor marked, but refused below
+    [[ -n "$tcp4" ]] && skip="ip daddr @tcponly4 udp dport 443 return"
+    [[ -n "$tcp6" ]] && skip+="${skip:+$'\n'        }ip6 daddr @tcponly6 udp dport 443 return"
     cat <<EOF
 table inet $WM_NFT_TABLE {}
 delete table inet $WM_NFT_TABLE
@@ -64,6 +78,8 @@ table inet $WM_NFT_TABLE {
                      172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } }
     set local6 { type ipv6_addr; flags interval; auto-merge;
         elements = { ::1/128, fc00::/7, fe80::/10, ff00::/8 } }
+$([[ -n "$tcp4" ]] && printf '    set tcponly4 { type ipv4_addr; flags interval; auto-merge; elements = { %s } }' "$tcp4")
+$([[ -n "$tcp6" ]] && printf '    set tcponly6 { type ipv6_addr; flags interval; auto-merge; elements = { %s } }' "$tcp6")
 
     chain from_clients {
         meta mark $engine return
@@ -71,6 +87,7 @@ table inet $WM_NFT_TABLE {
         fib daddr type local return
         ip daddr @local4 return
         ip6 daddr @local6 return
+        $skip
         meta nfproto ipv4 tcp dport { 80, 443 } counter tproxy ip to 127.0.0.1:$p meta mark set $m accept
         meta nfproto ipv4 udp dport 443 counter tproxy ip to 127.0.0.1:$p meta mark set $m accept
 EOF
@@ -99,6 +116,7 @@ EOF
         fib daddr type local return
         ip daddr @local4 return
         ip6 daddr @local6 return
+        $skip
         meta nfproto ipv4 tcp dport { 80, 443 } counter meta mark set $m
         meta nfproto ipv4 udp dport 443 counter meta mark set $m
 EOF
@@ -110,7 +128,31 @@ EOF
     }
 EOF
     [[ "$refuse6" == 1 ]] && _refuse6_rules "$engine"
+    [[ -n "$tcp4$tcp6" ]] && _tcp_only_rules "$engine" "$tcp4" "$tcp6"
     echo "}"
+}
+
+# refused with an ICMP answer, so the app moves to TCP instead of waiting
+_tcp_only_rules() {   # <engine mark> <IPv4 ranges> <IPv6 ranges>
+    local pat
+    printf '    chain noquic {\n        meta mark %s return\n' "$1"
+    [[ -n "$2" ]] && echo "        ip daddr @tcponly4 udp dport 443 counter reject with icmp type port-unreachable"
+    [[ -n "$3" ]] && echo "        ip6 daddr @tcponly6 udp dport 443 counter reject with icmpv6 type port-unreachable"
+    cat <<EOF
+    }
+
+    chain output_noquic {
+        type filter hook output priority filter; policy accept;
+        jump noquic
+    }
+
+    chain forward_noquic {
+        type filter hook forward priority filter; policy accept;
+EOF
+    while read -r pat; do
+        [[ -n "$pat" ]] && echo "        iifname \"$pat\" jump noquic"
+    done < <(forward_ifaces | sort -u)
+    echo "    }"
 }
 
 # The servers carry IPv4 only. Refused here, before a connection exists, an app

@@ -173,6 +173,32 @@ is "to any other address: direct" "direct direct" "$(chain_of 93.184.215.14)"
 wait
 wm service off instagram >/dev/null 2>&1; wm apply >/dev/null 2>&1
 
+group "Instagram music only"
+way_of() {   # <name> -> the exit used by a TLS connection to it
+    (sleep 4) | timeout 8 openssl s_client -quiet -connect "$1:443" -servername "$1" >/dev/null 2>&1 &
+    sleep 2
+    printf 'header = "Authorization: Bearer %s"\n' "$(cat /var/lib/warp-manager/api.secret)" \
+        | curl -s -K - http://127.0.0.1:47950/connections \
+        | jq -r --arg h "$1" '[.connections[] | select(.metadata.host == $h) | .chains[0]] | first // "none"'
+    wait
+}
+quic_to() {   # <address> -> refused | silent
+    python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3); s.connect((sys.argv[1], 443))
+try:
+    s.send(b"x" * 1200); s.recv(100)
+except (ConnectionRefusedError, PermissionError):   # a client gets the first, this server the second
+    print("refused")
+except OSError:
+    print("silent")' "$1"
+}
+wm service on instagram-music >/dev/null 2>&1; wm apply >/tmp/apply.log 2>&1
+is "the app API goes through the server" "vpn" "$(way_of i.instagram.com | cut -c1-3)"
+is "photos and reels stay direct" "direct" "$(way_of scontent.cdninstagram.com)"
+is "QUIC to Meta is refused at once" "refused" "$(quic_to 157.240.22.63)"
+wm service off instagram-music >/dev/null 2>&1; wm apply >/dev/null 2>&1
+is "and allowed again when it is off" "silent" "$(quic_to 157.240.22.63)"
+
 group "update"
 pack() { tar -czf "$1" -C /tmp/release WARP-Manager-main; }
 mkdir -p /tmp/release/WARP-Manager-main
