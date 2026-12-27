@@ -63,6 +63,16 @@ is "a list without a final newline stays intact" "one,two" "$(list_read "$SB/l" 
 group "catalogue"
 yes_ "shipped categories load" grep -qx AI <(catalog_categories)
 yes_ "members load"            grep -qx openai <(catalog_members AI)
+yes_ "all of Meta is one choice" grep -qx meta <(catalog_members "All Meta Services")
+missing=""
+for id in instagram facebook whatsapp threads; do
+    for d in $(prov_field "$id" domains); do
+        # covered when the name, or a parent of it, is listed
+        ok=""; for m in $(prov_field meta domains); do [[ "$d" == "$m" || "$d" == *".$m" ]] && ok=1; done
+        [[ -n "$ok" ]] || missing+="$d "
+    done
+done
+is "and it covers each Meta service" "" "$missing"
 printf 'id=mine\nname=My service\ndomains=mine.example.org bad;domain\n' >"$WM_CONF_DIR/providers/mine.conf"
 yes_ "your own provider is listed" grep -qx mine <(catalog_members "My services")
 no_  "an unknown id cannot be enabled" service_enable nosuchthing
