@@ -25,7 +25,7 @@ is()  { [[ "$2" == "$3" ]] && ok "$1" || no "$1" "$2" "$3"; }
 sect(){ printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 # --- load the real code, with the host-specific bits stubbed ----------------
-for lib in common warp routing providers adblock ipcheck singbox automation presets diag purge; do
+for lib in common warp wg_outbound routing providers adblock ipcheck singbox automation presets diag purge; do
     source "${WM_ROOT}/lib/${lib}.sh"
 done
 WM_PROVIDERS_DIR="${WM_ROOT}/data/providers"
@@ -534,6 +534,40 @@ eval "$(sed -n '/^warp_is_healthy() {/,/^}/p' "${WM_ROOT}/lib/warp.sh")"
 singbox_write_config >/dev/null 2>&1
 is "warp_enabled=0 puts warp outbound on direct mark" "$WM_MARK_DIRECT" "$(jq -r '.outbounds[] | select(.tag=="warp") | .routing_mark' "$WM_SINGBOX_CONF")"
 conf_set source_ips ""; conf_set warp_geoip ""; conf_set direct_geoip ""; conf_set direct_geosite ""; conf_set warp_enabled 1
+
+# ===========================================================================
+sect "Custom WireGuard Outbound"
+WM_CUSTOM_WG_DIR="$SB/wireguard"
+cat >"$SB/sample.conf" <<'WGCONF'
+[Interface]
+# Bouncing = 3
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.2.0.2/32, 2a07:b944::2:2/128
+DNS = 10.2.0.1, 2a07:b944::2:1
+
+[Peer]
+# US-FREE#6
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 37.19.200.1:51820
+# Endpoint = [2a02:6ea0:d213:2130::10]:51820
+PersistentKeepalive = 25
+WGCONF
+
+WG_SAVED="$(custom_wg_import_file "$SB/sample.conf" "US FREE #6")"
+is "sanitizes saved filename" "US-FREE--6.conf" "$WG_SAVED"
+conf_set custom_wg_active "$WG_SAVED"
+egress_set_mode wireguard
+singbox_write_config >/dev/null 2>&1
+is "wg outbound generates valid JSON" "0" "$(jq -e . "$WM_SINGBOX_CONF" >/dev/null 2>&1; echo $?)"
+is "wg outbound type is wireguard" "wireguard" "$(jq -r '.outbounds[] | select(.tag=="warp") | .type' "$WM_SINGBOX_CONF")"
+is "wg outbound ignores commented IPv6 endpoint" "37.19.200.1" "$(jq -r '.outbounds[] | select(.tag=="warp") | .server' "$WM_SINGBOX_CONF")"
+is "wg outbound parses port" "51820" "$(jq -r '.outbounds[] | select(.tag=="warp") | .server_port' "$WM_SINGBOX_CONF")"
+is "wg outbound parses both addresses" "2" "$(jq '.outbounds[] | select(.tag=="warp") | .local_address | length' "$WM_SINGBOX_CONF")"
+is "wg outbound sets direct loop-guard mark" "$WM_MARK_DIRECT" "$(jq -r '.outbounds[] | select(.tag=="warp") | .routing_mark' "$WM_SINGBOX_CONF")"
+is "outbound_label shows active WG name" "WG: US-FREE--6" "$(outbound_label)"
+custom_wg_delete "$WG_SAVED"
+is "deleting last WG config reverts to warp mode" "warp" "$(egress_mode)"
 
 printf '\n'
 printf '  \033[1mResult:\033[0m \033[32m%d passed\033[0m  \033[31m%d failed\033[0m\n\n' "$PASS" "$FAIL"

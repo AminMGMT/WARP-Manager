@@ -8,7 +8,7 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 WM_ROOT="${WM_ROOT:-$(dirname "$(dirname "$SELF")")}"
 export WM_ROOT
 # shellcheck source=/dev/null
-for lib in common warp routing providers adblock ipcheck singbox automation presets diag purge; do
+for lib in common warp wg_outbound routing providers adblock ipcheck singbox automation presets diag purge; do
     src="${WM_ROOT}/lib/${lib}.sh"
     [[ -f "$src" ]] || { echo "Library not found: $src" >&2; exit 1; }
     source "$src"
@@ -322,7 +322,9 @@ _sync_custom_provider() {
 # Bring the whole engine to the desired state (WARP + sing-box + TPROXY).
 # Order matters: sing-box must be up BEFORE the TPROXY rules, or 80/443 would break.
 engine_apply() {
-    if warp_is_enabled; then
+    if [[ "$(egress_mode)" == "wireguard" ]]; then
+        log_info "Egress mode is custom WireGuard ($(custom_wg_active)); skipping wg-quick@${WM_IFACE}."
+    elif warp_is_enabled; then
         warp_is_up || warp_up || return 1
     else
         log_info "WARP is disabled (warp_enabled=0); applying sing-box and nftables in direct mode."
@@ -335,7 +337,7 @@ engine_apply() {
     ipcheck_timer_setup                      # auto exit-IP health check (if enabled)
     autorestart_timer_setup                  # scheduled restart (if enabled)
     rm -f "$WM_WATCHDOG_STATE" 2>/dev/null   # fresh apply clears any fail-open state
-    if warp_is_enabled; then warp_trace_ip >/dev/null 2>&1 || true; fi   # warm the exit-IP cache for the header
+    if [[ "$(egress_mode)" == "warp" ]] && warp_is_enabled; then warp_trace_ip >/dev/null 2>&1 || true; fi
 }
 
 apply_pretty() {
@@ -534,6 +536,159 @@ menu_geo_rules() {
                 engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET"
                 pause ;;
             6)
+                printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
+                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
+                             || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
+                pause ;;
+            0|"") return ;;
+        esac
+    done
+}
+
+# =========================================================================
+# Outbound — choose Cloudflare WARP or a custom WireGuard .conf outbound
+# =========================================================================
+_menu_outbound_paste() {
+    banner
+    printf '\n %sAdd WireGuard Outbound (Paste in Terminal)%s\n\n' "$C_BOLD$C_PRIMARY" "$C_RESET"
+    local name
+    read -rp " Config name (blank = auto): " name
+    printf '\n %sPaste the WireGuard .conf below.%s\n' "$C_GRAY" "$C_RESET"
+    printf ' %sWhen done, type %sEND%s on a new line (or press Ctrl+D).%s\n\n' \
+        "$C_GRAY" "$C_WHITE$C_BOLD" "$C_RESET$C_GRAY" "$C_RESET"
+    local tmp line
+    tmp="$(mktemp)"
+    while IFS= read -r line; do
+        [[ "$line" == "END" || "$line" == "end" ]] && break
+        printf '%s\n' "$line" >>"$tmp"
+    done
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        printf '\n %sEmpty input — cancelled.%s\n' "$C_YELLOW" "$C_RESET"
+        pause; return 1
+    fi
+    local saved
+    if ! saved="$(custom_wg_import_file "$tmp" "$name")"; then
+        rm -f "$tmp"
+        printf '\n %sInvalid WireGuard config (needs PrivateKey, Address, PublicKey, Endpoint).%s\n' "$C_RED" "$C_RESET"
+        pause; return 1
+    fi
+    rm -f "$tmp"
+    conf_set custom_wg_active "$saved"
+    egress_set_mode wireguard
+    printf '\n %sSaved as %s and set as active Outbound.%s\n' "$C_GREEN" "$saved" "$C_RESET"
+    printf ' %sApplying...%s\n' "$C_GRAY" "$C_RESET"
+    if engine_apply; then
+        printf ' %sApplied! Selected services now exit via WireGuard (%s).%s\n' "$C_GREEN" "${saved%.conf}" "$C_RESET"
+    else
+        printf ' %sFailed to apply — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
+    fi
+    pause
+}
+
+_menu_outbound_manage() {
+    while true; do
+        banner
+        printf '\n %sSaved WireGuard Configs%s   %s(%s)%s\n\n' \
+            "$C_BOLD$C_PRIMARY" "$C_RESET" "$C_GRAY" "$WM_CUSTOM_WG_DIR" "$C_RESET"
+        local -a files=()
+        mapfile -t files < <(custom_wg_list)
+        local active; active="$(custom_wg_active)"
+        if (( ${#files[@]} > 0 )); then
+            local i mark
+            for (( i = 0; i < ${#files[@]}; i++ )); do
+                if [[ "${files[$i]}" == "$active" ]]; then
+                    mark="${C_GREEN}●${C_RESET}"
+                else
+                    mark="${C_GRAY}○${C_RESET}"
+                fi
+                printf '   %s%d%s  %b  %s\n' "$C_PRIMARY" "$(( i + 1 ))" "$C_RESET" "$mark" "${files[$i]}"
+            done
+        else
+            printf '   %s(none — use Paste in Terminal to add one)%s\n' "$C_DIM" "$C_RESET"
+        fi
+        printf '\n %s#%s select   %s- #%s delete   %s0%s back\n\n' \
+            "$C_PRIMARY" "$C_RESET" "$C_PRIMARY" "$C_RESET" "$C_PRIMARY" "$C_RESET"
+        read -rp " > " ch
+        case "$ch" in
+            0|"") return ;;
+            -|-\ *)
+                local raw="${ch#-}"
+                raw="${raw# }"
+                [[ -z "$raw" ]] && read -rp " Number or filename to delete: " raw
+                local target=""
+                if [[ "$raw" =~ ^[0-9]+$ ]] && (( raw >= 1 && raw <= ${#files[@]} )); then
+                    target="${files[$(( raw - 1 ))]}"
+                elif [[ -f "${WM_CUSTOM_WG_DIR}/${raw}" ]]; then
+                    target="$raw"
+                elif [[ -f "${WM_CUSTOM_WG_DIR}/${raw}.conf" ]]; then
+                    target="${raw}.conf"
+                fi
+                if [[ -n "$target" ]]; then
+                    custom_wg_delete "$target"
+                    printf '\n %sDeleted %s. Applying...%s\n' "$C_YELLOW" "$target" "$C_RESET"
+                    engine_apply >/dev/null 2>&1 || true
+                    pause
+                fi ;;
+            *)
+                if [[ "$ch" =~ ^[0-9]+$ ]] && (( ch >= 1 && ch <= ${#files[@]} )); then
+                    local pick="${files[$(( ch - 1 ))]}"
+                    conf_set custom_wg_active "$pick"
+                    egress_set_mode wireguard
+                    printf '\n %sSwitched to %s. Applying...%s\n' "$C_GRAY" "$pick" "$C_RESET"
+                    engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
+                                 || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
+                    pause
+                fi ;;
+        esac
+    done
+}
+
+menu_outbound() {
+    while true; do
+        banner
+        status_line
+        local mode active lbl
+        mode="$(egress_mode)"
+        active="$(custom_wg_active)"
+        lbl="$(outbound_label)"
+        printf '\n %sOutbound%s   %sActive: %s%s%s\n\n' \
+            "$C_BOLD$C_PRIMARY" "$C_RESET" "$C_GRAY" "$C_GREEN" "$lbl" "$C_RESET"
+        printf '   %s1%s  Use Cloudflare WARP %s\n' "$C_PRIMARY$C_BOLD" "$C_RESET" \
+            "$([[ "$mode" == "warp" ]] && printf '%s●%s' "$C_GREEN" "$C_RESET" || printf '%s○%s' "$C_GRAY" "$C_RESET")"
+        printf '   %s2%s  Use Custom WireGuard %s%s\n' "$C_PRIMARY$C_BOLD" "$C_RESET" \
+            "$([[ "$mode" == "wireguard" ]] && printf '%s●%s' "$C_GREEN" "$C_RESET" || printf '%s○%s' "$C_GRAY" "$C_RESET")" \
+            "$([[ -n "$active" ]] && printf '  %s[%s]%s' "$C_GRAY" "${active%.conf}" "$C_RESET" || printf '  %s[none]%s' "$C_DIM" "$C_RESET")"
+        printf '   %s3%s  Add WireGuard Config (Paste in Terminal)\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+        printf '   %s4%s  Select / Manage Saved Configs\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+        printf '   %s5%s  Apply Now\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+        printf '   %s0%s  Back\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+        read -rp $'\n > ' ch
+        case "$ch" in
+            1)
+                egress_set_mode warp
+                printf '\n %sSwitching to Cloudflare WARP...%s\n' "$C_GRAY" "$C_RESET"
+                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
+                             || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
+                pause ;;
+            2)
+                if [[ -z "$active" || ! -s "${WM_CUSTOM_WG_DIR}/${active}" ]]; then
+                    local first; first="$(custom_wg_list | head -n1)"
+                    if [[ -z "$first" ]]; then
+                        printf '\n %sNo WireGuard config saved yet. Use option 3 to paste one.%s\n' "$C_YELLOW" "$C_RESET"
+                        pause; continue
+                    fi
+                    conf_set custom_wg_active "$first"
+                    active="$first"
+                fi
+                egress_set_mode wireguard
+                printf '\n %sSwitching to WireGuard (%s)...%s\n' "$C_GRAY" "${active%.conf}" "$C_RESET"
+                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
+                             || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
+                pause ;;
+            3) _menu_outbound_paste ;;
+            4) _menu_outbound_manage ;;
+            5)
                 printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
                 engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
                              || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
@@ -1309,6 +1464,17 @@ case "${1:-}" in
     --down)      require_root; routing_teardown; systemctl stop "$WM_SINGBOX_SERVICE" >/dev/null 2>&1; warp_down; exit $? ;;
     --disable-warp) require_root; warp_disable; warp_down; systemctl disable --now "$WM_IPCHECK_TIMER" >/dev/null 2>&1 || true; engine_apply; exit $? ;;
     --enable-warp)  require_root; warp_enable; engine_apply; exit $? ;;
+    --import-wg)
+        require_root
+        _wg_saved="$(custom_wg_import_file "${2:-}" "${3:-}")" || exit 1
+        conf_set custom_wg_active "$_wg_saved"
+        egress_set_mode wireguard
+        log_info "Imported WireGuard outbound: ${_wg_saved}"
+        engine_apply; exit $? ;;
+    --egress)
+        require_root
+        egress_set_mode "${2:-}" || die "Usage: warp-manager --egress warp|wireguard"
+        engine_apply; exit $? ;;
     --change-ip) require_root; warp_change_ip && singbox_reload; exit $? ;;
     --import-account) require_root; warp_import_account "${2:-}" && engine_apply; exit $? ;;
     --location)  warp_location; exit 0 ;;
@@ -1350,6 +1516,8 @@ WARP Manager
   warp-manager --down         stop the engine (remove TPROXY, stop sing-box/WARP)
   warp-manager --disable-warp disable only WARP (keep sing-box/Ad Blocker in direct mode)
   warp-manager --enable-warp  re-enable WARP and apply the engine
+  warp-manager --import-wg FILE [NAME]  import a WireGuard .conf outbound and activate it
+  warp-manager --egress warp|wireguard  switch active outbound between WARP and WireGuard
   warp-manager --diagnose     show which traffic paths exist and which are intercepted
   warp-manager --change-ip    get a new WARP IP
   warp-manager --import-account FILE  import a wgcf-account.toml from another server
@@ -1383,19 +1551,21 @@ while true; do
     printf '   %s2%s  Ad Blocker %s\n' "$C_PRIMARY$C_BOLD" "$C_RESET" \
         "$(adblock_is_enabled && printf '%s● ON%s' "$C_GREEN" "$C_RESET" || printf '%s○ OFF%s' "$C_GRAY" "$C_RESET")"
     printf '   %s3%s  GeoIP / GeoSite Rules\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-    printf '   %s4%s  Restart All Services\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-    printf '   %s5%s  Update\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-    printf '   %s6%s  Uninstall\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-    printf '   %s7%s  Exit\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+    printf '   %s4%s  Outbound   %s[%s]%s\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$C_GREEN" "$(outbound_label)" "$C_RESET"
+    printf '   %s5%s  Restart All Services\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+    printf '   %s6%s  Update\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+    printf '   %s7%s  Uninstall\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+    printf '   %s8%s  Exit\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
     read -rp $'\n > ' choice
     case "$choice" in
         1) menu_warp ;;
         2) menu_adblock ;;
         3) menu_geo_rules ;;
-        4) action_restart_all ;;
-        5) action_update ;;
-        6) action_uninstall ;;
-        7|q|Q|0) clear 2>/dev/null || true; exit 0 ;;
+        4) menu_outbound ;;
+        5) action_restart_all ;;
+        6) action_update ;;
+        7) action_uninstall ;;
+        8|q|Q|0) clear 2>/dev/null || true; exit 0 ;;
         *) ;;
     esac
 done

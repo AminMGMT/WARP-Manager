@@ -435,10 +435,9 @@ watchdog_run() {
     _warp_cache_stale && warp_cache_refresh_bg
 
     # The config is written either for a working WARP tunnel or for "degraded"
-    # (selected services go direct). If reality no longer matches what the running
-    # config assumes, rebuild it — otherwise a tunnel that came back stays unused,
-    # or one that went away keeps black-holing the selected services.
-    if singbox_is_up; then
+    # (selected services go direct). Skip this when a custom WireGuard outbound is
+    # active so the watchdog never overwrites it with degraded mode.
+    if singbox_is_up && { ! command -v egress_mode >/dev/null 2>&1 || [[ "$(egress_mode)" != "wireguard" ]]; }; then
         local want have streak
         want="$(warp_is_healthy && echo warp || echo degraded)"
         have="$(cat "${WM_STATE_DIR}/singbox.mode" 2>/dev/null || echo warp)"

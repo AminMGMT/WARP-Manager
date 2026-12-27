@@ -246,8 +246,27 @@ singbox_write_config() {
     # selected site. Judge by a real handshake, not just "the interface exists", and
     # degrade to direct when there is none: the services lose their clean IP but keep
     # working, and the watchdog switches back as soon as WARP recovers.
-    local warp_mode="warp"; warp_is_healthy || warp_mode="degraded"
-    [[ "$warp_mode" == "degraded" ]] && log_warn "WARP has no live handshake; selected services go direct until it recovers."
+    local warp_mode="warp" warp_ob_json=""
+    if command -v egress_mode >/dev/null 2>&1 && [[ "$(egress_mode)" == "wireguard" ]]; then
+        local wg_path; wg_path="$(custom_wg_active_path)"
+        if [[ -n "$wg_path" && -s "$wg_path" ]] && warp_ob_json="$(custom_wg_parse_to_json "$wg_path" "$WM_MARK_DIRECT")"; then
+            warp_mode="wireguard"
+        else
+            warp_mode="degraded"
+            warp_ob_json=""
+            log_warn "Custom WireGuard outbound is missing or invalid; selected services go direct."
+        fi
+    else
+        warp_is_healthy || warp_mode="degraded"
+        [[ "$warp_mode" == "degraded" ]] && log_warn "WARP has no live handshake; selected services go direct until it recovers."
+    fi
+    if [[ -z "$warp_ob_json" ]]; then
+        if [[ "$warp_mode" == "warp" ]]; then
+            warp_ob_json="$(jq -n --argjson m "$WM_MARK_WARP" '{type:"direct", tag:"warp", routing_mark:$m}')"
+        else
+            warp_ob_json="$(jq -n --argjson m "$WM_MARK_DIRECT" '{type:"direct", tag:"warp", routing_mark:$m}')"
+        fi
+    fi
 
     jq -n \
         --argjson geos "$geos_json" \
@@ -268,6 +287,7 @@ singbox_write_config() {
         --arg adsgeosite "$ads_geosite" \
         --arg rsdir "$WM_RULESET_DIR" \
         --arg warpmode "$warp_mode" \
+        --argjson warpob "$warp_ob_json" \
         --argjson net "$net_json" \
         --arg port "$WM_SINGBOX_PORT" \
         --arg warpmark "$WM_MARK_WARP" \
@@ -297,11 +317,8 @@ singbox_write_config() {
       ),
       outbounds: (
         [
-          # In degraded mode the "warp" outbound is a plain direct one: the tunnel is
-          # down, so marking would only send the traffic into a black hole.
-          ( if $warpmode == "warp"
-            then { type:"direct", tag:"warp", routing_mark:($warpmark|tonumber) }
-            else { type:"direct", tag:"warp", routing_mark:($dirmark|tonumber) } end ),
+          # Either Cloudflare WARP (mark 51888), custom WireGuard outbound, or direct (degraded).
+          $warpob,
           { type:"direct", tag:"direct", routing_mark:($dirmark|tonumber) },
           { type:"block",  tag:"block" }
         ]
