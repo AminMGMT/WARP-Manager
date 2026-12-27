@@ -503,85 +503,12 @@ _menu_geo_list() {
     done
 }
 
-menu_dns_rules() {
-    while true; do
-        banner
-        status_line
-        local dsvr ddet dstate
-        dsvr="$(conf_get dns_server "")"
-        ddet="$(conf_get dns_detour direct)"
-        [[ -n "$dsvr" ]] && dstate="${C_GREEN}${dsvr}${C_RESET}" || dstate="${C_DIM}(off)${C_RESET}"
-        printf '\n %sCustom DNS Rules%s   %s(per-domain / per-geosite)%s\n\n' \
-            "$C_BOLD$C_PRIMARY" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '   %s1%s  DNS Server       %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$dstate"
-        printf '   %s2%s  DNS Domains      %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$(_geo_list_summary dns_domains)"
-        printf '   %s3%s  DNS GeoSite      %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$(_geo_list_summary dns_geosite)"
-        printf '   %s4%s  DNS Detour       %s%s%s\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$C_WHITE" "$ddet" "$C_RESET"
-        printf '   %s5%s  Disable / Clear DNS\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-        printf '   %s6%s  Apply Now\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-        printf '   %s0%s  Back\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-        read -rp $'\n > ' ch
-        case "$ch" in
-            1)
-                banner
-                printf '\n %sSelect DNS Server%s\n\n' "$C_BOLD$C_PRIMARY" "$C_RESET"
-                printf '   %s1%s  1.1.1.1\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-                printf '   %s2%s  8.8.8.8\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-                printf '   %s3%s  9.9.9.9\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-                printf '   %s4%s  https://1.1.1.1/dns-query\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-                printf '   %s5%s  https://dns.google/dns-query\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-                printf '   %s6%s  Custom (IP, tls://, or https://)\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-                printf '   %s0%s  Cancel\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
-                read -rp $'\n > ' sc
-                local picked=""
-                case "$sc" in
-                    1) picked="1.1.1.1" ;;
-                    2) picked="8.8.8.8" ;;
-                    3) picked="9.9.9.9" ;;
-                    4) picked="https://1.1.1.1/dns-query" ;;
-                    5) picked="https://dns.google/dns-query" ;;
-                    6) read -rp " DNS server: " picked ;;
-                esac
-                if [[ -n "$picked" ]]; then
-                    conf_set dns_server "$picked"
-                    printf '\n %sSaved (%s). Applying...%s\n' "$C_GRAY" "$picked" "$C_RESET"
-                    engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
-                                 || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
-                    pause
-                fi ;;
-            2) _menu_geo_list dns_domains "DNS Domains (resolve via custom DNS)" "openai.com  ai.com  ipinfo.io  spotify.com" ;;
-            3) _menu_geo_list dns_geosite "DNS GeoSite (resolve via custom DNS)" "google  spotify  category-ai-cn  sanctioned  ir" ;;
-            4)
-                if [[ "$ddet" == "warp" ]]; then conf_set dns_detour direct; else conf_set dns_detour warp; fi
-                printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
-                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
-                             || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
-                pause ;;
-            5)
-                conf_set dns_server ""
-                conf_set dns_domains ""
-                conf_set dns_geosite ""
-                printf '\n %sCleared. Applying...%s\n' "$C_GRAY" "$C_RESET"
-                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET"
-                pause ;;
-            6)
-                printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
-                engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
-                             || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"
-                pause ;;
-            0|"") return ;;
-        esac
-    done
-}
-
 menu_geo_rules() {
     while true; do
         banner
         status_line
-        local pmode wstate dsvr dstate
+        local pmode wstate
         pmode="$(wm_preserve_source_ips_mode)"
-        dsvr="$(conf_get dns_server "")"
-        [[ -n "$dsvr" ]] && dstate="${C_GREEN}${dsvr}${C_RESET}" || dstate="${C_DIM}(off)${C_RESET}"
         if warp_is_enabled; then wstate="${C_GREEN}enabled${C_RESET}"; else wstate="${C_RED}disabled (direct mode)${C_RESET}"; fi
         printf '\n %sGeoIP / GeoSite Rules%s   %s(FDeghy/Iran-v2ray-rules)%s\n\n' \
             "$C_BOLD$C_PRIMARY" "$C_RESET" "$C_GRAY" "$C_RESET"
@@ -591,8 +518,7 @@ menu_geo_rules() {
         printf '   %s4%s  WARP GeoIP       %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$(_geo_list_summary warp_geoip)"
         printf '   %s5%s  Multi-IP Mode    %s%s%s\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$C_WHITE" "$pmode" "$C_RESET"
         printf '   %s6%s  WARP Tunnel      %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$wstate"
-        printf '   %s7%s  Custom DNS       %b\n' "$C_PRIMARY$C_BOLD" "$C_RESET" "$dstate"
-        printf '   %s8%s  Apply Now\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
+        printf '   %s7%s  Apply Now\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         printf '   %s0%s  Back\n' "$C_PRIMARY$C_BOLD" "$C_RESET"
         read -rp $'\n > ' ch
         case "$ch" in
@@ -620,8 +546,7 @@ menu_geo_rules() {
                 printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
                 engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET"
                 pause ;;
-            7) menu_dns_rules ;;
-            8)
+            7)
                 printf '\n %sApplying...%s\n' "$C_GRAY" "$C_RESET"
                 engine_apply && printf ' %sApplied.%s\n' "$C_GREEN" "$C_RESET" \
                              || printf ' %sFailed — check /var/log/warp-manager.log.%s\n' "$C_RED" "$C_RESET"

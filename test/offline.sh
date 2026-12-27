@@ -533,20 +533,7 @@ is "warp_enabled=0 disables warp_is_enabled" "1" "$(warp_is_enabled; echo $?)"
 eval "$(sed -n '/^warp_is_healthy() {/,/^}/p' "${WM_ROOT}/lib/warp.sh")"
 singbox_write_config >/dev/null 2>&1
 is "warp_enabled=0 puts warp outbound on direct mark" "$WM_MARK_DIRECT" "$(jq -r '.outbounds[] | select(.tag=="warp") | .routing_mark' "$WM_SINGBOX_CONF")"
-is "dns block omitted when dns_server unset" "false" "$(jq 'has("dns")' "$WM_SINGBOX_CONF")"
-conf_set dns_server "1.1.1.1"
-conf_set dns_domains "openai.com"
-conf_set dns_geosite "google"
-conf_set dns_detour "direct"
-singbox_write_config >/dev/null 2>&1
-is "custom dns generates valid JSON" "0" "$(jq -e . "$WM_SINGBOX_CONF" >/dev/null 2>&1; echo $?)"
-is "custom dns sets sniff_override_destination=true" "true" "$(jq '.inbounds[0].sniff_override_destination' "$WM_SINGBOX_CONF")"
-is "custom dns configures 1.1.1.1 server" "1.1.1.1" "$(jq -r '.dns.servers[] | select(.tag=="custom-dns") | .address' "$WM_SINGBOX_CONF")"
-is "custom dns declares geosite-google rule_set" "1" "$(jq '[.route.rule_set[].tag | select(.=="geosite-google")] | length' "$WM_SINGBOX_CONF")"
-is "custom dns adds domain rule" "custom-dns" "$(jq -r '.dns.rules[] | select(.domain==["openai.com"]) | .server' "$WM_SINGBOX_CONF")"
-is "custom dns has no undeclared rule-set" "" "$(undeclared)"
 conf_set source_ips ""; conf_set warp_geoip ""; conf_set direct_geoip ""; conf_set direct_geosite ""; conf_set warp_enabled 1
-conf_set dns_server ""; conf_set dns_domains ""; conf_set dns_geosite ""; conf_set dns_detour direct
 
 printf '\n'
 printf '  \033[1mResult:\033[0m \033[32m%d passed\033[0m  \033[31m%d failed\033[0m\n\n' "$PASS" "$FAIL"
