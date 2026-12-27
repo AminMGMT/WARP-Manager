@@ -9,7 +9,7 @@ export WM_ROOT="$SB/root" WM_CONF_DIR="$SB/etc" WM_STATE_DIR="$SB/var" WM_BIN_DI
        WM_SYSTEMD_DIR="$SB/systemd" WM_LOG="$SB/wm.log"
 mkdir -p "$WM_ROOT" "$SB/stub"
 cp -R "$HERE/lib" "$HERE/data" "$HERE/bin" "$WM_ROOT/"
-for lib in env catalog accounts engine redirect health svctest gemini dns preset system menu; do
+for lib in env catalog servers engine redirect health svctest gemini dns preset system menu; do
     source "$WM_ROOT/lib/$lib.sh"
 done
 
@@ -27,23 +27,8 @@ require_root() { :; }
 host_has_v6() { return 1; }
 ip()        { case "$*" in "-4 route show default") echo "default via 10.0.0.1 dev eth0" ;; esac; }
 systemctl() { echo "$*" >>"$SB/systemctl.log"; }
+curl()      { return 7; }                       # nothing is ever fetched
 ss()        { echo "LISTEN 0 4096 127.0.0.1:$WM_TPROXY_PORT 0.0.0.0:*"; }
-
-# a fake wgcf: deterministic files, switchable failures
-cat >"$SB/stub/wgcf" <<'EOF'
-#!/usr/bin/env bash
-case "$1" in
-    register) [[ -f "$FAKE_WGCF_FAIL" ]] && { echo "429 Too Many Requests"; exit 1; }
-              printf "access_token = 'a'\nprivate_key = 'P%s'\n" "$RANDOM$RANDOM" >wgcf-account.toml ;;
-    update)   ! grep -q "BADKEY" wgcf-account.toml ;;
-    generate) printf '[Interface]\nPrivateKey = %s\nAddress = 172.16.0.2/32, 2606:4700:110::2/128\n[Peer]\nPublicKey = PUB\n' \
-                  "$(sed -n "s/^private_key = '\(.*\)'/\1/p" wgcf-account.toml)" >wgcf-profile.conf ;;
-esac
-EOF
-chmod +x "$SB/stub/wgcf"
-export FAKE_WGCF_FAIL="$SB/wgcf.fail"
-WM_WGCF_BIN="$SB/stub/wgcf"; WM_REGISTER_WAIT=0
-wgcf_install() { :; }
 
 cat >"$SB/stub/sing-box" <<'EOF'
 #!/usr/bin/env bash
@@ -55,6 +40,10 @@ export FAKE_CHECK_FAIL="$SB/check.fail"
 WM_SINGBOX_BIN="$SB/stub/sing-box"
 ruleset_fetch() { mkdir -p "$WM_RULESET_DIR"; : >"$WM_RULESET_DIR/geosite-$1.srs"; echo x >"$WM_RULESET_DIR/geosite-$1.srs"; }
 ensure_dirs
+# every scenario gets its own empty server folder, inside the sandbox
+FOLDERS=0
+new_folder() { FOLDERS=$((FOLDERS + 1)); S="$SB/servers-$FOLDERS"; mkdir -p "$S"; conf_set servers_dir "$S"; }
+new_folder
 
 # --- basics -----------------------------------------------------------------
 group "validators and settings"
@@ -71,60 +60,17 @@ is "an empty value removes it" "none" "$(conf_get license_key none)"
 printf 'one' >"$SB/l"; list_add "$SB/l" two
 is "a list without a final newline stays intact" "one,two" "$(list_read "$SB/l" | paste -sd, -)"
 
-group "catalogue and routes"
+group "catalogue"
 yes_ "shipped categories load" grep -qx AI <(catalog_categories)
 yes_ "members load"            grep -qx openai <(catalog_members AI)
 printf 'id=mine\nname=My service\ndomains=mine.example.org bad;domain\n' >"$WM_CONF_DIR/providers/mine.conf"
 yes_ "your own provider is listed" grep -qx mine <(catalog_members "My services")
 no_  "an unknown id cannot be enabled" service_enable nosuchthing
 service_enable openai; service_enable claude; service_enable mine; service_enable gemini
-route_set claude direct; route_set gemini auto-direct
-is "routes are stored" "direct auto-direct auto" "$(route_mode claude) $(route_mode gemini) $(route_mode openai)"
 domain_add "https://custom.example.net/page" >/dev/null 2>&1
 no_ "junk is not added as a domain" domain_add 'x;rm -rf /'
 
-# --- accounts ---------------------------------------------------------------
-group "WARP accounts"
-accounts_ensure 2 >/dev/null 2>&1
-is "two accounts are registered" "1,2" "$(account_ids | paste -sd, -)"
-before="$(profile_get 1 PrivateKey)"
-: >"$FAKE_WGCF_FAIL"
-no_ "a rate-limited registration fails" account_register 1
-is "and leaves the old account alone" "$before" "$(profile_get 1 PrivateKey)"
-rm -f "$FAKE_WGCF_FAIL"
-no_ "a malformed license key is refused" account_license "x'; y"
-no_ "a rejected key changes nothing" account_license BADKEY
-is "the account survives a rejected key" "$before" "$(profile_get 1 PrivateKey)"
-is "and the key is not saved" "" "$(conf_get license_key)"
-yes_ "a good key is applied" account_license GOOD-KEY
-account_remove 2
-is "an account can be removed" "1" "$(account_ids | paste -sd, -)"
-printf "private_key = 'IMPORTED'\n" >"$SB/acct.toml"
-account_import "$SB/acct.toml" >/dev/null 2>&1
-is "an account can be imported" "IMPORTED" "$(profile_get 2 PrivateKey)"
-
-# --- engine config ----------------------------------------------------------
-group "engine config"
-rulesets_refresh >/dev/null 2>&1
-engine_config >"$SB/c.json"
-q() { jq -rc "$1" "$SB/c.json"; }
-is "one endpoint per account" '["warp-1","warp-2"]' "$(q '[.endpoints[].tag]')"
-is "both addresses are read from one line" '["172.16.0.2/32","2606:4700:110::2/128"]' "$(q '.endpoints[0].address')"
-is "selector falls back to direct" '["warp-1","warp-2","direct"]' "$(q '.outbounds[1].outbounds')"
-is "selected domain goes via WARP" "true" "$(q '[.route.rules[] | select(.outbound=="warp") | .domain // [] | .[]] | index("mine.example.org") != null')"
-is "your own domain too" "true" "$(q '[.route.rules[] | select(.outbound=="warp") | .domain // [] | .[]] | index("custom.example.net") != null')"
-is "a pinned-direct service is direct" "true" "$(q '[.route.rules[] | select(.outbound=="direct") | .domain // [] | .[]] | index("claude.ai") != null')"
-is "and wins over the WARP rules" "true" "$(q '(.route.rules | map((.outbound=="direct") and ((.domain//[])|index("claude.ai")!=null)) | index(true)) < (.route.rules | map(.outbound=="warp") | index(true))')"
-is "junk domains never reach the config" "0" "$(grep -c 'bad;domain' "$SB/c.json")"
-is "probe ports map to their account" "47941,47942" "$(q '[.inbounds[] | select(.tag|startswith("probe-warp")) | .listen_port] | join(",")')"
-is "the engine marks its own sockets" "51889" "$(q '.route.default_mark')"
-echo warp-2 >"$WM_STATE_DIR/active"; engine_config >"$SB/c.json"
-is "the chosen account survives a restart" "warp-2" "$(q '.outbounds[1].default')"
-echo direct >"$WM_STATE_DIR/active"; engine_config >"$SB/c.json"
-is "direct is never baked in as the default" "warp-1" "$(q '.outbounds[1].default')"
-echo warp-9 >"$WM_STATE_DIR/active"; engine_config >"$SB/c.json"
-is "a vanished account is not selected" "warp-1" "$(q '.outbounds[1].default')"
-
+# --- apply ------------------------------------------------------------------
 group "apply"
 yes_ "a valid config is applied" engine_apply
 is "config is private" "600" "$(stat -f %Lp "$WM_ENGINE_CONF" 2>/dev/null || stat -c %a "$WM_ENGINE_CONF")"
@@ -155,20 +101,120 @@ conf_set forward_mode auto
 is "only well-formed interface names are used" "eth7" "$(forward_ifaces | paste -sd, -)"
 conf_set forward_ifaces ""
 
-# --- health -----------------------------------------------------------------
-group "failover"
-NOW=warp-1; WORKING=""
+# --- servers -------------------------------------------------------------------
+group "server files"
+key() { head -c32 /dev/zero | tr '\0' "$1" | base64; }
+K1="$(key a)" K2="$(key b)" K3="$(key c)" K4="$(key d)"
+wg() {   # <file> <private key> <endpoint> [address] [public key]
+    printf '[Interface]\r\nPrivateKey = %s\r\nAddress = %s\r\nDNS = 10.0.0.1\r\nPostUp = touch %s\r\n[Peer]\r\nPublicKey = %s\r\nAllowedIPs = 0.0.0.0/0\r\nEndpoint = %s\r\n' \
+        "$2" "${4:-10.14.0.2/16}" "$SB/pwned" "${5:-$K2}" "$3" >"$S/$1.conf"
+}
+sj() { servers_json 2>/dev/null | jq -c "$1"; }
+new_folder
+is "an empty folder is no servers" "[]" "$(sj .)"
+wg us-nyc "$K1" us-nyc.prod.surfshark.com:51820
+wg "us-lax (1)" "$K1" us-lax.prod.surfshark.com:51820 10.14.0.2/16 "$K3"
+wg copy "$K1" us-nyc.prod.surfshark.com:51820
+is "every file becomes a server, a copy only once" '["vpn-us-lax","vpn-us-nyc"]' "$(sj 'map(.tag) | sort')"
+is "with what the file says" '["us-nyc.prod.surfshark.com",51820,["10.14.0.2/16"]]' \
+   "$(sj '.[] | select(.tag=="vpn-us-nyc") | [.peers[0].address, .peers[0].port, .address]')"
+is "nothing else is taken from a file" "0" "$(servers_json 2>/dev/null | grep -cE 'PostUp|pwned|10\.0\.0\.1')"
+
+new_folder
+wg a "$K1" 192.0.2.10:51820 '10.2.0.2, fd00::2' "$K3"; wg b "$K1" 192.0.2.11:51820
+wg us-x "$K1" x.one.example.com:51820; wg us-x2 "$K1" x.two.example.com:51820
+is "an IP takes the file name, equal names are numbered" '["vpn-a","vpn-b","vpn-x","vpn-x-2"]' "$(sj 'map(.tag) | sort')"
+is "a bare address gets its prefix" '["10.2.0.2/32","fd00::2/128"]' "$(sj '.[] | select(.tag=="vpn-a") | .address')"
+
+new_folder
+wg short abc v.example.com:51820; wg port "$K1" v.example.com:99999; wg noport "$K1" v.example.com
+wg addr "$K1" v.example.com:51820 '$(id)'; wg pub "$K1" v.example.com:51820 10.0.0.2/32 nope
+echo hello >"$S/junk.conf"
+is "damaged files are left out" "[]" "$(sj .)"
+is "and the reason is logged" "1" "$(servers_json 2>&1 >/dev/null | grep -c 'Skipped port.conf: no valid Endpoint')"
+
+new_folder
+wg us-nyc '<insert_your_private_key_here>' us-nyc.prod.surfshark.com:51820
+is "a placeholder key is not used" "[]" "$(sj .)"
+yes_ "and is noticed" servers_need_key
+engine_apply() { echo applied >>"$SB/kapplied"; }
+no_ "a wrong key is refused" key_set <<<"not-a-key"
+yes_ "your key is saved" key_set <<<" $K4 "
+is "privately" "600" "$(stat -f %Lp "$WM_KEY_FILE" 2>/dev/null || stat -c %a "$WM_KEY_FILE")"
+is "and fills such files" "$K4" "$(servers_json 2>/dev/null | jq -r '.[0].private_key')"
+no_ "then nothing needs a key" servers_need_key
+h="$(servers_hash)"; is "an untouched folder keeps its fingerprint" "$h" "$(servers_hash)"
+wg us-lax "$K1" us-lax.prod.surfshark.com:51820 10.14.0.2/16 "$K3"
+no_ "a new file changes it" test "$h" = "$(servers_hash)"
+unset -f engine_apply
+eval "$(sed -n '/^engine_apply() {/,/^}/p' "$WM_ROOT/lib/engine.sh")"
+
+# --- config --------------------------------------------------------------------
+group "config"
+: >"$WM_ENABLED_FILE"; : >"$WM_CUSTOM_FILE"; rm -f "$WM_STATE_DIR/active"
+service_enable openai; service_enable google-ai; domain_add custom.example.net >/dev/null 2>&1
+q() { jq -c "$1" "$SB/c.json"; }
+engine_config >"$SB/c.json"
+is "both servers are endpoints" '["vpn-us-lax","vpn-us-nyc"]' "$(q '.endpoints | map(.tag) | sort')"
+is "the selector has them and direct" '["direct","vpn-us-lax","vpn-us-nyc"]' "$(q '.outbounds[] | select(.tag=="exit") | .outbounds | sort')"
+is "it never starts on direct" "true" "$(q '.outbounds[] | select(.tag=="exit") | .default | startswith("vpn-")')"
+echo vpn-us-nyc >"$WM_STATE_DIR/active"; engine_config >"$SB/c.json"
+is "it starts on the last one used" '"vpn-us-nyc"' "$(q '.outbounds[] | select(.tag=="exit") | .default')"
+out_exit() { q '[.route.rules[] | select(.outbound=="exit") | .domain_suffix // [] | .[]]'; }
+is "selected services and your domains use it" "true" "$(out_exit | jq 'index(".openai.com") != null and index(".google.com") != null and index(".custom.example.net") != null')"
+is "an unselected one does not" "true" "$(out_exit | jq 'index(".claude.ai") == null')"
+is "everything else is direct" '"direct"' "$(q .route.final)"
+is "YouTube is carved out before Google" "true" "$(q '(.route.rules | map((.domain_suffix//[])|index(".youtube.com")!=null) | index(true)) < (.route.rules | map((.domain_suffix//[])|index(".google.com")!=null) | index(true))')"
+is "IPv4-only servers refuse IPv6 for those services" "true" "$(q '[.route.rules[] | select(.ip_version==6 and .action=="reject") | .domain_suffix // [] | .[]] | index(".google.com") != null')"
+is "and look names up as IPv4" '"ipv4_only"' "$(q '[.route.rules[] | select(.inbound=="probe-vpn" and .action=="resolve")][0].strategy')"
+wg us-nyc "$K1" us-nyc.prod.surfshark.com:51820 '10.14.0.2/16, fd00::2'
+wg us-lax "$K1" us-lax.prod.surfshark.com:51820 '10.14.0.2/16, fd00::2' "$K3"
+engine_config >"$SB/c.json"
+is "servers with IPv6 refuse nothing" "0" "$(q '[.route.rules[] | select(.ip_version==6)] | length')"
+FILLED="$S"; new_folder; engine_config >"$SB/c.json"; S="$FILLED"; conf_set servers_dir "$S"
+is "without servers there is no tunnel and nothing is refused" "0" "$(q '[.endpoints[], (.outbounds[] | select(.tag!="direct")), (.route.rules[] | select(.outbound=="exit" or .action=="reject"))] | length')"
+
+# --- picking the fastest -------------------------------------------------------
+group "fastest server"
+NOW=vpn-us-nyc
 api_now() { echo "$NOW"; }
 api_select() { NOW="$1"; }
-warp_ok() { [[ " $WORKING " == *" $1 "* ]]; }
-WORKING="warp-1 warp-2"; health_exits >/dev/null 2>&1; is "a working account is kept" "warp-1" "$NOW"
-WORKING="warp-2";        health_exits >/dev/null 2>&1; is "a dead one is replaced" "warp-2" "$NOW"
-WORKING="";              health_exits >/dev/null 2>&1; is "one bad round is not enough" "warp-2" "$NOW"
-health_exits >/dev/null 2>&1; is "with none left twice, go direct" "direct" "$NOW"
-WORKING="warp-1";        health_exits >/dev/null 2>&1; is "and come back when one recovers" "warp-1" "$NOW"
-WORKING="warp-1 warp-2"; warp_rotate >/dev/null 2>&1;  is "rotate moves to the next" "warp-2" "$NOW"
-warp_rotate >/dev/null 2>&1; is "and wraps around" "warp-1" "$NOW"
-WORKING="warp-1"; no_ "rotate reports when there is no other" warp_rotate
+LIST=""
+servers_measure() { echo m >>"$SB/measured.n"; printf '%s' "$LIST" | tr ',' '\n' | grep . | sort -n; }
+server_alive() { [[ ",$LIST," == *" $1,"* ]]; }
+LIST="90 vpn-us-lax,120 vpn-us-nyc"; servers_pick >/dev/null 2>&1; is "a small difference changes nothing" "vpn-us-nyc" "$NOW"
+LIST="60 vpn-us-lax,130 vpn-us-nyc"; servers_pick >/dev/null 2>&1; is "a clearly faster one is used" "vpn-us-lax" "$NOW"
+conf_set switch_tolerance 0; LIST="59 vpn-us-nyc,60 vpn-us-lax"; servers_pick >/dev/null 2>&1; is "with no tolerance, always the fastest" "vpn-us-nyc" "$NOW"
+conf_set switch_tolerance ""
+LIST="150 vpn-us-lax"; servers_pick >/dev/null 2>&1; is "a silent one is left at once" "vpn-us-lax" "$NOW"
+LIST=""; no_ "no answer at all is reported" servers_pick
+
+group "health"
+rm -f "$WM_STATE_DIR/all-down" "$WM_STATE_DIR/measured"; NOW=vpn-us-nyc
+LIST="80 vpn-us-lax,100 vpn-us-nyc"; health_servers >/dev/null 2>&1; : >"$SB/measured.n"
+health_servers >/dev/null 2>&1; is "a working server is not re-measured every time" "0" "$(grep -c . "$SB/measured.n")"
+LIST="80 vpn-us-lax"; health_servers >/dev/null 2>&1; is "a dead one is replaced at once" "vpn-us-lax" "$NOW"
+LIST="20 vpn-us-nyc,80 vpn-us-lax"; health_servers >/dev/null 2>&1; is "a faster one waits for the next round" "vpn-us-lax" "$NOW"
+echo 1000000000 >"$WM_STATE_DIR/measured"; health_servers >/dev/null 2>&1; is "and is taken then" "vpn-us-nyc" "$NOW"
+LIST=""; health_servers >/dev/null 2>&1; is "one silent round is tolerated" "vpn-us-nyc" "$NOW"
+health_servers >/dev/null 2>&1; is "the second goes direct" "direct" "$NOW"
+LIST="300 vpn-us-lax"; health_servers >/dev/null 2>&1; is "and returns when a server does" "vpn-us-lax" "$NOW"
+
+group "health applies changed files"
+engine_apply() { servers_hash >"$WM_HASH_FILE"; echo applied >>"$SB/fapplied"; }
+engine_active() { return 1; }
+: >"$SB/fapplied"; servers_hash >"$WM_HASH_FILE"
+health_run >/dev/null 2>&1; is "nothing new, nothing done" "0" "$(grep -c . "$SB/fapplied")"
+wg us-sea "$K1" us-sea.prod.surfshark.com:51820 10.14.0.2/16 "$K1"
+health_run >/dev/null 2>&1; health_run >/dev/null 2>&1
+is "a new file is applied once" "1" "$(grep -c . "$SB/fapplied")"
+
+group "daily restart"
+printf '{"endpoints":[{},{}]}' >"$WM_ENGINE_CONF"
+: >"$SB/systemctl.log"; LIST="80 vpn-us-lax,90 vpn-us-nyc"; daily_run >/dev/null 2>&1
+is "all servers answer: the engine is left alone" "0" "$(grep -c '^restart' "$SB/systemctl.log")"
+: >"$SB/systemctl.log"; LIST="80 vpn-us-lax"; daily_run >/dev/null 2>&1
+is "one is silent: restart, to resolve its name again" "1" "$(grep -c '^restart' "$SB/systemctl.log")"
 
 # --- service test -------------------------------------------------------------
 group "service test"
@@ -178,33 +224,24 @@ is "403 is refused"       refused   "$(verdict 403 https://a.com/)"
 is "region page is refused" refused "$(verdict 200 https://claude.ai/app-unavailable-in-region)"
 is "a domain name is not mistaken" ok "$(verdict 200 https://unavailable.com/home)"
 is "timeout"              no-answer "$(verdict 000 https://a.com/)"
-is "direct works"         direct    "$(recommend ok ok)"
-is "only WARP works"      warp      "$(recommend refused ok)"
-is "neither"              unclear   "$(recommend refused refused)"
-route_set claude warp; route_set gemini auto-direct; route_set openai auto; route_set mine auto
 engine_active() { return 0; }
-engine_apply() { echo applied >>"$SB/applied"; }
-test_exit_tag() { echo warp-1; }
-# openai and claude work directly, gemini and mine do not
-probe_url() {
-    if [[ "$1" == direct && ( "$2" == *gemini* || "$2" == *mine* ) ]]; then echo "refused 403"; else echo "ok 200"; fi
-}
-test_all >/dev/null 2>&1
-is "a plain test changes nothing" "warp auto-direct auto auto" "$(route_mode claude) $(route_mode gemini) $(route_mode openai) $(route_mode mine)"
-test_all apply >/dev/null 2>&1
-is "apply moves only what it should" "warp auto auto-direct auto" "$(route_mode claude) $(route_mode gemini) $(route_mode openai) $(route_mode mine)"
-is "and restarts once" "1" "$(grep -c applied "$SB/applied")"
+NOW=vpn-us-lax
+probe_url() { if [[ "$1" == direct ]]; then echo "refused 403"; else echo "ok 200"; fi; }
+out="$(test_services 2>&1)"
+is "every selected service is shown both ways" "2" "$(grep -cE 'refused\(403\) +ok\(200\)' <<<"$out")"
+yes_ "one domain can be tested" grep -q 'example.org' <(test_services example.org 2>&1)
+NOW=direct; no_ "not while no server answers" test_services
 
 # --- presets -------------------------------------------------------------------
 group "presets"
-conf_set license_key SECRET-KEY; conf_set forward_mode vpn
-code="$(preset_export)"; safe="$(preset_export nolicense)"
-: >"$WM_ENABLED_FILE"; : >"$WM_CUSTOM_FILE"; conf_set license_key ""; conf_set forward_mode off
+service_enable claude; service_enable mine; service_enable gemini; service_enable openai
+conf_set forward_mode vpn
+code="$(preset_export)"
+: >"$WM_ENABLED_FILE"; : >"$WM_CUSTOM_FILE"; conf_set forward_mode off
 preset_import "$code" >/dev/null 2>&1
-is "a code restores the selection" "claude,gemini,mine,openai" "$(services_selected | sort | paste -sd, -)"
-is "and settings" "SECRET-KEY vpn" "$(conf_get license_key) $(conf_get forward_mode)"
-conf_set license_key ""; preset_import "$safe" >/dev/null 2>&1
-is "a code without the key carries none" "" "$(conf_get license_key)"
+is "a code restores the selection" "claude,gemini,google-ai,mine,openai" "$(services_selected | sort | paste -sd, -)"
+is "and settings" "vpn" "$(conf_get forward_mode)"
+is "a code carries no key or server" "0" "$(preset_payload | grep -cE "$K4|surfshark")"
 no_ "a damaged code is refused" preset_import "WMP1.AAAA.1"
 printf '# warp-manager preset v1\n[settings]\nforward_mode=$(touch %s)\nlicense_key=a b\nquic_mode=light\n[services]\n../../etc\n_custom\nopenai\n[custom-domains]\n$(id).com\nok.example.com\n' "$SB/pwned" >"$SB/evil"
 preset_import "$SB/evil" >/dev/null 2>&1
@@ -221,65 +258,13 @@ is "the newer flag form too"       "open "      "$(page '{"45631641":true}')"
 is "app page without it is closed" "closed IRN" "$(page 'x ,2,1,200,"IRN" z')"
 is "a captcha page is unknown"     unknown      "$(page '<title>Sorry</title>')"
 is "no answer"                     unreachable  "$(page '' 000)"
-
-# a fake world: VERDICT[n] is what account n answers through the engine
-rm -rf "$WM_ACCOUNTS_DIR"; accounts_ensure 2 >/dev/null 2>&1
-declare -A VERDICT
-engine_active() { return 0; }
-engine_apply() { echo applied >>"$SB/gapplied"; }
-api_now() { echo "$NOW"; }
-api_select() { NOW="$1"; }
-warp_ok() { return 0; }
-gemini_check() { local n=$(( $1 - WM_PROBE_PORT )); echo "${VERDICT[$n]:-unknown}"; }
-TRY_NEW="closed IRN"; TRY_IDLE="closed IRN"
-gemini_try() { echo "$2" >>"$SB/tried"; [[ "$1" == "$WM_ACCOUNTS_DIR"/* ]] && echo "$TRY_IDLE" || echo "$TRY_NEW"; }
-reset() { NOW=warp-1; : >"$SB/tried"; : >"$SB/gapplied"; rm -f "$WM_ACCOUNTS_DIR"/*/{gemini,endpoint}; }
-registered="$SB/registered"
-eval "$(declare -f account_new | sed '1s/account_new/_real_account_new/')"
-account_new() { echo x >>"$registered"; _real_account_new; }
-
-reset; : >"$registered"; VERDICT=([1]="open DEU" [2]="closed IRN")
-yes_ "a working account is kept" gemini_find
-is "without any search" "warp-1 0" "$NOW $(grep -c . "$SB/tried")"
-reset; VERDICT=([1]="closed IRN" [2]="open DEU")
-gemini_find >/dev/null 2>&1
-is "the next account is used when it opens" "warp-2 open closed" "$NOW $(gemini_recorded 2) $(gemini_recorded 1)"
-
-reset; VERDICT=([1]="closed IRN" [2]="closed IRN"); TRY_IDLE="open DEU"
-gemini_find >/dev/null 2>&1
-is "then another endpoint of an idle account" "warp-2 1 1" "$NOW $(grep -c . "$SB/gapplied") $(wm_endpoint_ok "$(cat "$WM_ACCOUNTS_DIR/2/endpoint")" && echo 1)"
-is "and that endpoint is used in the config" "$(cat "$WM_ACCOUNTS_DIR/2/endpoint")" "$(account_endpoint 2)"
-is "the account in use is never re-tried elsewhere" "1" "$(grep -c . "$SB/tried")"
-
-reset; : >"$registered"; TRY_IDLE="closed IRN"; TRY_NEW="open DEU"
-gemini_find >/dev/null 2>&1
-is "then a new account" "warp-3 1" "$NOW $(grep -c . "$registered")"
-is "which takes a free slot" "1,2,3" "$(account_ids | paste -sd, -)"
-
-account_remove 3 >/dev/null 2>&1; reset; : >"$registered"; TRY_NEW="closed IRN"
-no_ "nothing found is reported" gemini_find
-is "the current account stays, not direct" "warp-1" "$NOW"
-is "the search is bounded" "3 8" "$(grep -c . "$registered") $(grep -c . "$SB/tried" | awk '{ print ($1 <= 8) ? 8 : $1 }')"
-is "and leaves no extra accounts" "1,2" "$(account_ids | paste -sd, -)"
-conf_set gemini_new_accounts 0; reset; : >"$registered"
-gemini_find >/dev/null 2>&1
-is "registration can be turned off" "0" "$(grep -c . "$registered")"
-conf_set gemini_new_accounts ""
-
-reset; : >"$registered"; VERDICT=([1]="unknown" [2]="unknown")
-gemini_find >/dev/null 2>&1; is "an unclear page does not start a search" "2 0 0" "$? $(grep -c . "$SB/tried") $(grep -c . "$registered")"
-
-reset; VERDICT=([1]="closed IRN" [2]="open DEU"); rm -f "$WM_STATE_DIR"/gemini.{checked,searched}
-health_gemini >/dev/null 2>&1; is "health moves to an account that opens Gemini" "warp-2" "$NOW"
-VERDICT=([1]="closed IRN" [2]="closed IRN"); health_gemini >/dev/null 2>&1
-is "but only checks every few minutes" "0" "$(grep -c . "$SB/tried")"
-rm -f "$WM_STATE_DIR/gemini.checked"; : >"$SB/systemctl.log"; health_gemini >/dev/null 2>&1
-is "when all fail it starts a search of its own" "1" "$(grep -c '^start --no-block warp-manager-gemini' "$SB/systemctl.log")"
-rm -f "$WM_STATE_DIR/gemini.checked"; : >"$SB/systemctl.log"; health_gemini >/dev/null 2>&1
-is "at most once in six hours" "0" "$(grep -c gemini "$SB/systemctl.log")"
-conf_set gemini_gate 0; rm -f "$WM_STATE_DIR/gemini.checked"; NOW=warp-1; VERDICT=([1]="closed IRN" [2]="open DEU")
-health_gemini >/dev/null 2>&1; is "the gate can be switched off" "warp-1" "$NOW"
-conf_set gemini_gate ""
+is "a supported country is open without any flag" "open USA"   "$(page 'x ,2,1,200,"USA" z')"
+is "a blocked one is closed even with the flag"   "closed IRN" "$(page 'x 45631641,null,true ,2,1,200,"IRN" z')"
+is "so is Russia"                                 "closed RUS" "$(page ',2,1,200,"RUS"')"
+gemini_check() { [[ "$1" == "$WM_PROBE_PORT" ]] && echo "closed IRN" || echo "open USA"; }
+NOW=vpn-us-lax
+out="$(gemini_report 2>&1)"
+is "both ways are reported" "closed IRN|open USA" "$(awk '/direct/ { a=$(NF-1)" "$NF } /us-lax/ { b=$(NF-1)" "$NF } END { print a"|"b }' <<<"$out")"
 
 group "dns"
 is "every listed server is an address" "0" "$(dns_servers | cut -d'|' -f1 | while read -r a; do wm_is_ip "$a" || echo "$a"; done | grep -c .)"
@@ -293,7 +278,7 @@ dig() { case "$1" in
         esac; }
 _gemini_page() { echo "$*" >>"$SB/pages"; case "$*" in *142.250.0.2*) echo "open DEU" ;; *) echo "closed IRN" ;; esac; }
 engine_active() { return 0; }
-NOW=warp-1
+NOW=vpn-us-lax
 is "address and time are read" "142.250.0.1 12" "$(dns_query 8.8.8.8)"
 is "a silent server gives nothing" "" "$(dns_query 77.88.8.8)"
 : >"$SB/pages"; out="$(dns_check 2>&1)"
@@ -312,19 +297,15 @@ no_ "all silent is reported" dns_check 77.88.8.8
 unset -f dig
 
 group "version 1 upgrade"
-rm -rf "$WM_ACCOUNTS_DIR"; mkdir -p "$WM_STATE_DIR/wgcf"
-printf "private_key = 'V1KEY'\n" >"$WM_STATE_DIR/wgcf/wgcf-account.toml"
-printf '[Interface]\nPrivateKey = V1KEY\n' >"$WM_STATE_DIR/wgcf/wgcf-profile.conf"
 printf 'id=homemade\nname=Homemade\ndomains=homemade.example.org\n' >"$WM_ROOT/data/providers/homemade.conf"
 printf 'homemade\n_custom\nopenai\n' >"$WM_ENABLED_FILE"
 v1_import_data "$HERE/data/providers" >/dev/null 2>&1
-is "the account is kept" "V1KEY" "$(profile_get 1 PrivateKey)"
 yes_ "your own provider is kept" test -f "$WM_CONF_DIR/providers/homemade.conf"
 is "shipped providers are not copied" "2" "$(ls "$WM_CONF_DIR/providers" | wc -l | tr -d ' ')"
 is "the old generated entry is dropped" "homemade,openai" "$(services_selected | paste -sd, -)"
 
 group "menu"
-out="$(printf '' | ( engine_active() { return 1; }; redirect_installed() { return 1; }; warp_trace() { :; }; menu_main ) 2>&1; echo "rc=$?")"
+out="$(printf '' | ( engine_active() { return 1; }; redirect_installed() { return 1; }; exit_trace() { :; }; api_now() { :; }; menu_main ) 2>&1; echo "rc=$?")"
 is "no input ends the menu instead of looping" "rc=0" "$(tail -n1 <<<"$out")"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

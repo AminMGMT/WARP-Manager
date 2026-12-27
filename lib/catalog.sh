@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The service catalogue, your selection, your own domains and per-service routes.
+# The service catalogue, your selection and your own domains.
 # Shipped services live in $WM_ROOT/data; yours in $WM_CONF_DIR/providers, which
 # updates never touch.
 
@@ -53,25 +53,6 @@ services_selected() {
     done < <(list_read "$WM_ENABLED_FILE")
     return 0
 }
-
-# --- routes ---------------------------------------------------------------
-# auto        via WARP (default)
-# auto-direct a test showed it works without WARP (set by "wm test --apply")
-# warp/direct pinned by you; tests never change these
-route_mode() {   # <id>
-    local m=""
-    [[ -f "$WM_ROUTES_FILE" ]] && m="$(awk -v i="$1" '$1 == i { m = $2 } END { print m }' "$WM_ROUTES_FILE")"
-    printf '%s' "${m:-auto}"
-}
-route_set() {   # <id> <auto|auto-direct|warp|direct>
-    wm_is_id "$1" || return 1
-    case "$2" in auto|auto-direct|warp|direct) ;; *) return 1 ;; esac
-    mkdir -p "$WM_CONF_DIR"
-    { [[ -f "$WM_ROUTES_FILE" ]] && awk -v i="$1" '$1 != i' "$WM_ROUTES_FILE"
-      [[ "$2" != auto ]] && printf '%s %s\n' "$1" "$2"
-      true; } >"$WM_ROUTES_FILE.tmp" && mv -f "$WM_ROUTES_FILE.tmp" "$WM_ROUTES_FILE"
-}
-route_is_direct() { [[ "$(route_mode "$1")" == *direct ]]; }
 
 # --- own domains ----------------------------------------------------------
 domain_clean() {   # accepts a URL, prints the bare host; fails if it is not a domain

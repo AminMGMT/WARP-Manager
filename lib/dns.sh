@@ -5,8 +5,6 @@
 WM_DNS_NAME="gemini.google.com"
 
 dns_servers() { list_read "$WM_ROOT/data/dns.conf"; }          # "address|provider"
-wm_is_ip() { [[ "$1" =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9A-Fa-f]*:[0-9A-Fa-f:]+)$ ]]; }
-
 dns_query() {   # <server> -> "<address> <ms>", nothing when it does not answer
     dig "@$1" "$WM_DNS_NAME" A +time="${WM_DNS_TIMEOUT:-3}" +tries=2 +noall +answer +stats 2>/dev/null \
         | awk '$4 == "A" && ip == "" { ip = $5 } /^;; Query time:/ { ms = $4 }
@@ -71,30 +69,30 @@ dns_check() {   # [server...]   (default: the list in data/dns.conf)
     fi
     mapfile -t addrs < <(printf '%s\n' "${addrs[@]}" | sort -u)
 
-    local now exit_tag=""
+    local now server=""
     now="$(api_now)"
-    [[ "$now" == warp-* ]] && exit_tag="$now"
+    [[ "$now" == vpn-* ]] && server="${now#vpn-}"
     log_step "Opening Gemini at the ${#addrs[@]} different addresses they gave..."
-    local -A direct=() warp=()
+    local -A direct=() vpn=()
     _dns_direct() { _dns_page direct "$1"; }
-    _dns_warp() { _dns_page "$exit_tag" "$1"; }
+    _dns_vpn() { _dns_page vpn "$1"; }
     _dns_each 6 "$dir/d" _dns_direct "${addrs[@]}"
-    [[ -n "$exit_tag" ]] && _dns_each 6 "$dir/w" _dns_warp "${addrs[@]}"
+    [[ -n "$server" ]] && _dns_each 6 "$dir/w" _dns_vpn "${addrs[@]}"
     for (( i = 0; i < ${#addrs[@]}; i++ )); do
         direct[${addrs[i]}]="$(cat "$dir/d$i" 2>/dev/null)"
-        warp[${addrs[i]}]="$(cat "$dir/w$i" 2>/dev/null)"
+        vpn[${addrs[i]}]="$(cat "$dir/w$i" 2>/dev/null)"
     done
 
-    printf '\n  %-24s %-11s %7s  %-15s %-12s %s\n' "DNS server" provider time answer direct "${exit_tag:-warp}"
+    printf '\n  %-24s %-11s %7s  %-15s %-12s %s\n' "DNS server" provider time answer direct "${server:-vpn}"
     local answered=0 open=0
     local -a rows=()
     for (( i = 0; i < ${#servers[@]}; i++ )); do
         ans=""; read -r ans ms <"$dir/q$i" 2>/dev/null
         wm_is_ip "$ans" || continue
         answered=$((answered + 1))
-        [[ "${direct[$ans]}" == open* || "${warp[$ans]}" == open* ]] && open=$((open + 1))
+        [[ "${direct[$ans]}" == open* || "${vpn[$ans]}" == open* ]] && open=$((open + 1))
         rows+=("$ms|$(printf '  %-24s %-11s %5sms  %-15s %-12s %s' \
-            "${servers[i]}" "${names[i]}" "$ms" "$ans" "${direct[$ans]}" "${warp[$ans]:--}")")
+            "${servers[i]}" "${names[i]}" "$ms" "$ans" "${direct[$ans]}" "${vpn[$ans]:--}")")
     done
     printf '%s\n' "${rows[@]}" | sort -t'|' -k1,1n | cut -d'|' -f2-
     rm -rf "$dir"

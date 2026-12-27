@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Install or upgrade (Debian/Ubuntu, or a dnf-based system). Run as root:
 #   sudo bash install.sh
-# Upgrading from version 1 keeps your selection, settings and WARP account. The old
-# version is stopped only after the new config has been built and checked.
+# Your WireGuard server files go in /root/surfshark (before or after installing).
+# Upgrading keeps your selection and settings. Version 1 is stopped only after the
+# new config has been built and checked.
 set -uo pipefail
 
 SRC="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 WM_ROOT="${WM_ROOT:-/opt/warp-manager}"
 TARGET="$WM_ROOT"
-for lib in env catalog accounts engine redirect health svctest gemini dns preset system; do
+for lib in env catalog servers engine redirect health svctest gemini dns preset system; do
     # shellcheck source=/dev/null
     source "$SRC/lib/$lib.sh"
 done
@@ -28,7 +29,6 @@ fi
 
 ensure_dirs
 engine_install
-wgcf_install
 
 upgrade=0
 [[ -f "$TARGET/lib/singbox.sh" ]] && v1_present && upgrade=1
@@ -38,7 +38,6 @@ if (( upgrade )); then
     v1_import_data "$SRC/data/providers"
     # build against the new catalogue before anything old is stopped
     WM_ROOT="$SRC"
-    accounts_ensure 1 || die "No WARP account available. Nothing was changed."
     rulesets_refresh
     candidate="$(engine_prepare)" || die "The new config is not valid. Nothing was changed."
     rm -f "$candidate"
@@ -55,17 +54,32 @@ chmod +x "$TARGET/bin/wm"
 ln -sf "$TARGET/bin/wm" /usr/local/bin/wm
 ln -sf "$TARGET/bin/wm" /usr/local/bin/warp-manager
 
+# left over from version 2, which used WARP
+rm -f "$WM_BIN_DIR/wgcf" "$WM_ROOT/lib/accounts.sh" "$WM_ROOT/lib/vpn.sh"
+systemctl stop warp-manager-gemini.service >/dev/null 2>&1
+
 # a fresh server starts with a small, useful selection
 if [[ ! -e "$WM_ENABLED_FILE" ]]; then
     for id in google-ai openai claude grok perplexity copilot; do service_enable "$id"; done
 fi
 
-accounts_ensure 2 || die "No WARP account could be registered. Import one: wm account import FILE, then: wm apply"
+dir="$(servers_dir)"
+mkdir -p "$dir" && chmod 700 "$dir"
+
 engine_apply || die "The engine did not start. Traffic is direct. See: journalctl -u $WM_SERVICE"
 
-if gemini_gate; then
-    log_step "Looking for a WARP exit that opens Gemini (can take a few minutes)..."
-    gemini_find || true            # not fatal: the other services work anyway
+# downloaded files may hold a placeholder instead of your key
+if [[ -t 0 ]] && servers_need_key; then
+    log_warn "Some server files carry no private key."
+    key_set || log_warn "Set it later with: sudo wm key"
+fi
+
+if [[ -z "$(server_files)" ]]; then
+    log_warn "No server files yet: everything goes direct for now."
+    log_warn "Copy your WireGuard .conf files into $dir ; they are picked up by themselves."
+else
+    servers_show
+    if [[ "$(api_now)" == vpn-* ]]; then gemini_report; fi
 fi
 
 log_info "Done. Open the menu with: sudo wm"

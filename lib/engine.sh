@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The engine (sing-box): install, generate config, apply, and its control API.
-# WARP runs inside it as WireGuard endpoints "warp-N"; the selector "warp" picks
-# the one in use, or "direct" when none of them works.
+# Your VPN servers run inside it as WireGuard endpoints "vpn-<name>"; the selector
+# "exit" holds the one in use, or "direct" when none of them answers.
 
 WM_SERVICE="warp-manager.service"
 
@@ -63,19 +63,16 @@ rulesets_refresh() {
 
 # --- config ---------------------------------------------------------------
 # what is selected, as "<kind> <value>" lines:
-#   dom/pri = domain via WARP (pri beats the carve-outs), off = forced direct,
-#   cat = geosite category via WARP
+#   dom = domain through the VPN, pri = the same and it beats the YouTube
+#   carve-out, cat = geosite category through the VPN
 _engine_selection() {
     local id kind d cat
     while read -r id; do
         kind=dom
         [[ "$(prov_field "$id" priority)" == 1 ]] && kind=pri
-        if route_is_direct "$id"; then kind=off
-        else
-            cat="$(prov_field "$id" category)"
-            if [[ -n "$cat" ]] && wm_is_category "$cat" && [[ -s "$WM_RULESET_DIR/geosite-$cat.srs" ]]; then
-                echo "cat $cat"
-            fi
+        cat="$(prov_field "$id" category)"
+        if [[ -n "$cat" ]] && wm_is_category "$cat" && [[ -s "$WM_RULESET_DIR/geosite-$cat.srs" ]]; then
+            echo "cat $cat"
         fi
         for d in $(prov_field "$id" domains | tr -d '*'); do
             wm_is_domain "$d" && echo "$kind $d"
@@ -90,105 +87,92 @@ _json_list() {   # <kind> from the selection on stdin -> JSON array
 
 host_has_v6() { ip -6 addr show dev lo 2>/dev/null | grep -q '::1'; }
 
-# one WireGuard endpoint as sing-box wants it
-endpoint_json() {   # <account dir> <ip:port> <tag>
-    local host="${2%:*}" port="${2##*:}"
-    host="${host#[}"; host="${host%]}"
-    # the private key goes through the environment, not the process list
-    PRIV="$(_profile_of "$1" PrivateKey)" jq -cn --arg tag "$3" \
-           --arg pub "$(_profile_of "$1" PublicKey)" --arg addr "$(_profile_of "$1" Address)" \
-           --arg host "$host" --argjson port "$port" --argjson mark "$WM_ENGINE_MARK" '
-      { type:"wireguard", tag:$tag, system:false, mtu:1280,
-        address: ($addr | gsub("[ \t]"; "") | split("[,\n]"; null) | map(select(length > 0))),
-        private_key:env.PRIV, routing_mark:$mark,
-        peers:[{ address:$host, port:$port, public_key:$pub,
-                 allowed_ips:["0.0.0.0/0","::/0"], persistent_keepalive_interval:25 }] }'
-}
-
-engine_accounts_json() {
-    local n
-    for n in $(account_ids); do
-        endpoint_json "$(account_dir "$n")" "$(account_endpoint "$n")" "warp-$n"
-    done | jq -sc .
-}
-
 engine_config() {   # -> JSON on stdout
-    local sel accounts active secret has_v6=false
+    local sel servers active secret has_v6=false
     sel="$(_engine_selection)"
-    accounts="$(engine_accounts_json)"
+    servers="$(servers_json)"
     active="$(cat "$WM_STATE_DIR/active" 2>/dev/null)"
     secret="$(api_secret)"
     host_has_v6 && has_v6=true
 
-    jq -n \
-        --argjson endpoints "$accounts" \
+    # the servers carry private keys: through the environment, not the process list
+    SERVERS="$servers" jq -n \
         --argjson dom "$(_json_list dom <<<"$sel")" \
         --argjson pri "$(_json_list pri <<<"$sel")" \
-        --argjson off "$(_json_list off <<<"$sel")" \
         --argjson cat "$(_json_list cat <<<"$sel")" \
         --argjson has_v6 "$has_v6" \
         --arg rsdir "$WM_RULESET_DIR" --arg active "$active" --arg secret "$secret" \
         --argjson tport "$WM_TPROXY_PORT" --argjson sport "$WM_SOCKS_PORT" \
-        --argjson pport "$WM_PROBE_PORT" --argjson aport "$WM_API_PORT" \
-        --argjson mark "$WM_ENGINE_MARK" '
-    ($endpoints | map(.tag)) as $tags
+        --argjson pport "$WM_PROBE_PORT" --argjson vport "$WM_VPN_PROBE_PORT" \
+        --argjson aport "$WM_API_PORT" --argjson mark "$WM_ENGINE_MARK" '
+    (env.SERVERS | fromjson) as $servers
+    | ($servers | map(.tag)) as $tags
+    | ($tags | length > 0) as $vpn
+    # a server with an IPv4 address only cannot carry IPv6
+    | ($servers | any(.address | any(contains(":")) | not)) as $v4
     | def subs: map("." + .);
-      # QUIC of a routed service is refused so apps fall back to TCP, which is
-      # the path that works reliably through WARP
-      def warp_rules($d):
-        if ($d|length) == 0 then [] else
+      # refuse IPv6 then, so apps fall back to IPv4, and look names up as IPv4
+      def v4_first($match):
+        if $v4 then
+          [ $match + { ip_version:6, action:"reject" },
+            $match + { action:"resolve", strategy:"ipv4_only" } ] else [] end;
+      # QUIC of a selected service is refused so apps fall back to TCP, which is
+      # the path that works reliably through a tunnel
+      def via($d):
+        if ($d|length) == 0 or ($vpn|not) then [] else
+          v4_first({ domain:$d }) + v4_first({ domain_suffix:($d|subs) }) +
           [ { network:"udp", domain:$d, action:"reject" },
             { network:"udp", domain_suffix:($d|subs), action:"reject" },
-            { domain:$d, outbound:"warp" },
-            { domain_suffix:($d|subs), outbound:"warp" } ] end;
+            { domain:$d, outbound:"exit" },
+            { domain_suffix:($d|subs), outbound:"exit" } ] end;
+      def via_sets($c):
+        if ($c|length) == 0 or ($vpn|not) then [] else
+          v4_first({ rule_set:($c|map("geosite-" + .)) }) +
+          [ { network:"udp", rule_set:($c|map("geosite-" + .)), action:"reject" },
+            { rule_set:($c|map("geosite-" + .)), outbound:"exit" } ] end;
     {
       log: { level:"warn", timestamp:true },
       dns: { servers: [ { type:"local", tag:"local" } ] },
-      endpoints: $endpoints,
+      endpoints: $servers,
       inbounds: (
         [ { type:"tproxy", tag:"tproxy4", listen:"127.0.0.1", listen_port:$tport } ]
         + (if $has_v6 then [ { type:"tproxy", tag:"tproxy6", listen:"::1", listen_port:$tport } ] else [] end)
         + [ { type:"mixed", tag:"socks", listen:"127.0.0.1", listen_port:$sport },
             { type:"mixed", tag:"probe-direct", listen:"127.0.0.1", listen_port:$pport } ]
-        + ($tags | map({ type:"mixed", tag:("probe-" + .), listen:"127.0.0.1",
-                         listen_port:($pport + (ltrimstr("warp-")|tonumber)) }))
+        + (if $vpn then [ { type:"mixed", tag:"probe-vpn", listen:"127.0.0.1", listen_port:$vport } ] else [] end)
       ),
-      outbounds: [
-        { type:"direct", tag:"direct" },
-        { type:"selector", tag:"warp", outbounds:($tags + ["direct"]),
-          # never start on "direct": the health check decides that, and a restart
-          # or reboot must not inherit it from a bad moment
-          default:( if ($tags | index($active)) then $active else ($tags[0] // "direct") end ) }
-      ],
+      outbounds: ([ { type:"direct", tag:"direct" } ]
+        + (if $vpn then
+             [ { type:"selector", tag:"exit", outbounds:($tags + ["direct"]),
+                 # never start on "direct": the health check decides that, and a
+                 # restart must not inherit it from a bad moment
+                 default:( if ($tags | index($active)) then $active else $tags[0] end ) } ]
+           else [] end)),
       route: {
         default_mark: $mark,
         default_domain_resolver: "local",
         rules: (
           # the probe ports always use their own exit
           [ { inbound:"probe-direct", outbound:"direct" } ]
-          + ($tags | map({ inbound:("probe-" + .), outbound:. }))
+          + (if $vpn then
+               (if $v4 then [ { inbound:"probe-vpn", action:"resolve", strategy:"ipv4_only" } ] else [] end)
+               + [ { inbound:"probe-vpn", outbound:"exit" } ]
+             else [] end)
           + [ { action:"sniff" },
-              # never tunnelled: account registration and the connectivity checks
-              # client apps measure their ping against
+              # never tunnelled: the connectivity checks client apps measure
+              # their ping against
               { domain_suffix:[".gstatic.com",".msftconnecttest.com",".msftncsi.com"], outbound:"direct" },
-              { domain:["api.cloudflareclient.com","clients3.google.com","clients4.google.com",
-                        "gstatic.com","www.apple.com","captive.apple.com","msftconnecttest.com",
-                        "msftncsi.com","detectportal.firefox.com","www.cloudflare.com"],
+              { domain:["clients3.google.com","clients4.google.com","gstatic.com","www.apple.com",
+                        "captive.apple.com","msftconnecttest.com","msftncsi.com",
+                        "detectportal.firefox.com","www.cloudflare.com"],
                 outbound:"direct" } ]
-          + warp_rules($pri)
+          + via($pri)
           # YouTube video stays off the tunnel
           + [ { domain_suffix:[".youtube.com",".googlevideo.com",".ytimg.com",".ggpht.com"], outbound:"direct" },
               { domain:["youtube.com","youtu.be","googlevideo.com","ytimg.com","youtubei.googleapis.com"],
                 outbound:"direct" } ]
-          # services routed direct win over broader selected ones
-          + (if ($off|length) > 0 then
-               [ { domain:$off, outbound:"direct" }, { domain_suffix:($off|subs), outbound:"direct" } ]
-             else [] end)
-          + (if ($cat|length) > 0 then
-               [ { network:"udp", rule_set:($cat|map("geosite-" + .)), action:"reject" },
-                 { rule_set:($cat|map("geosite-" + .)), outbound:"warp" } ]
-             else [] end)
-          + warp_rules($dom)
+          + via_sets($cat)
+          + via($dom)
         ),
         rule_set: ($cat | map({ type:"local", tag:("geosite-" + .), format:"binary",
                                 path:($rsdir + "/geosite-" + . + ".srs") })),
@@ -228,13 +212,18 @@ engine_apply() {
     wm_lock
     engine_install
     rulesets_refresh
+    # what this config is built from; the health check applies again when it changes
+    mkdir -p "$WM_STATE_DIR"; servers_hash >"$WM_HASH_FILE"
     local new
     new="$(engine_prepare)" || { log_warn "Nothing changed: the previous config keeps running."; wm_unlock; return 1; }
     [[ -f "$WM_ENGINE_CONF" ]] && cp -p "$WM_ENGINE_CONF" "$WM_ENGINE_CONF.prev"
     mv -f "$new" "$WM_ENGINE_CONF"
-    rm -f "$WM_FAILOPEN_FLAG" "$WM_STATE_DIR/gemini.checked"   # re-test soon
+    rm -f "$WM_FAILOPEN_FLAG" "$WM_STATE_DIR/all-down"
     units_install
-    if _engine_restart; then wm_unlock; log_info "Applied."; return 0; fi
+    if _engine_restart; then
+        servers_pick || true                  # start on the fastest one
+        wm_unlock; log_info "Applied."; return 0
+    fi
 
     # valid on paper but it does not start: go back to what worked
     if [[ -f "$WM_ENGINE_CONF.prev" ]]; then
@@ -262,18 +251,22 @@ _api() {
     printf 'header = "Authorization: Bearer %s"\n' "$(api_secret)" \
         | curl -s --max-time 5 --noproxy '*' -K - "$@"
 }
-api_now() { _api "http://127.0.0.1:$WM_API_PORT/proxies/warp" | jq -r '.now // empty' 2>/dev/null; }
-api_select() {   # <warp-N|direct>
+api_now() {   # the server in use: vpn-<name> or direct; nothing without servers
+    _api "http://127.0.0.1:$WM_API_PORT/proxies/exit" | jq -r '.now // empty' 2>/dev/null
+}
+api_select() {   # <vpn-name|direct>
     local code
     code="$(_api -X PUT -d "{\"name\":\"$1\"}" -o /dev/null -w '%{http_code}' \
-            "http://127.0.0.1:$WM_API_PORT/proxies/warp")"
+            "http://127.0.0.1:$WM_API_PORT/proxies/exit")"
     [[ "$code" == 204 ]] || return 1
     printf '%s\n' "$1" >"$WM_STATE_DIR/active"
 }
 
-probe_port() { [[ "$1" == direct ]] && echo "$WM_PROBE_PORT" || echo $(( WM_PROBE_PORT + ${1#warp-} )); }
+probe_port() {   # <direct|vpn>
+    [[ "$1" == direct ]] && echo "$WM_PROBE_PORT" || echo "$WM_VPN_PROBE_PORT"
+}
 
-warp_trace() {   # <warp-N|direct> -> Cloudflare's view of that exit
+exit_trace() {   # <direct|vpn> -> Cloudflare's view of that exit
     curl -s --max-time "${WM_PROBE_TIMEOUT:-8}" -x "socks5h://127.0.0.1:$(probe_port "$1")" \
         https://www.cloudflare.com/cdn-cgi/trace
 }

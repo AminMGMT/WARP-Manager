@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# End-to-end test with a real engine and a real WARP tunnel. It INSTALLS, breaks
-# and uninstalls WARP Manager, so it only runs where you say it is disposable:
-#   WM_E2E_DISPOSABLE=1 bash test/e2e.sh [path/to/wgcf-account.toml]
-# Meant for a throwaway container or VPS. With an account file no new WARP account
-# is registered (both slots are filled with copies of it).
+# End-to-end test with a real engine and real WireGuard servers. It INSTALLS,
+# breaks and uninstalls WARP Manager, so it only runs where you say it is
+# disposable:
+#   WM_E2E_DISPOSABLE=1 bash test/e2e.sh <folder with 2 or more .conf files> [key file]
+# Meant for a throwaway container or VPS. The key file holds your private key,
+# for server files that carry only a placeholder. Servers are "broken" with a
+# local nftables rule that drops the packets to them.
 set -uo pipefail
 [[ "${WM_E2E_DISPOSABLE:-}" == 1 ]] || { echo "Refusing: set WM_E2E_DISPOSABLE=1 on a throwaway machine." >&2; exit 2; }
 [[ "$(id -u)" -eq 0 ]] || { echo "Run as root." >&2; exit 2; }
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-ACCOUNT="${1:-}"
+FILES=("${1:?folder with .conf files}"/*.conf)
+KEYFILE="${2:-}"
+(( ${#FILES[@]} >= 2 )) || { echo "Need at least two .conf files." >&2; exit 2; }
+DIR=/root/surfshark
 
 PASS=0 FAIL=0
 is() {
@@ -16,85 +21,142 @@ is() {
     else FAIL=$((FAIL+1)); printf '  FAIL %s\n       expected: %s\n       actual:   %s\n' "$1" "$2" "$3"; fi
 }
 group() { printf '\n%s\n' "$1"; }
-warp_of() { curl -s --max-time 20 "$@" | sed -n 's/^warp=//p'; }
-rules()   { nft list table inet warpmgr >/dev/null 2>&1 && echo on || echo off; }
-now()     { wm status 2>/dev/null | awk '$1 == "Exit" { print $2 }'; }
-# the engine's own view of one exit
-exit_warp() { warp_of -x "socks5h://127.0.0.1:$1" https://www.cloudflare.com/cdn-cgi/trace; }
+rules() { nft list table inet warpmgr >/dev/null 2>&1 && echo on || echo off; }
+api()   { curl -s --max-time 5 -H "Authorization: Bearer $(cat /var/lib/warp-manager/api.secret)" "http://127.0.0.1:47950/$1"; }
+now()   { local n; n="$(api proxies/exit | jq -r '.now // empty' 2>/dev/null)"; echo "${n:-none}"; }
+loaded() { jq '.endpoints | length' /etc/warp-manager/engine.json; }
+health() { wm health >>/tmp/health.log 2>&1; }
+kind()  { [[ "$1" == vpn-* ]] && echo vpn || echo "$1"; }
 
-if [[ -n "$ACCOUNT" ]]; then
-    dir="$(dirname "$ACCOUNT")"
-    for n in 1 2; do
-        mkdir -p "/var/lib/warp-manager/accounts/$n"
-        cp "$dir/wgcf-account.toml" "$dir/wgcf-profile.conf" "/var/lib/warp-manager/accounts/$n/"
+# the exit the engine used for a download that is still running
+via() {   # <url> [curl options...]
+    local url="$1" host out="" i; shift
+    host="${url#https://}"; host="${host%%/*}"
+    curl -s -o /dev/null --max-time 30 --limit-rate 20k "$@" "$url" &
+    local pid=$!
+    for i in $(seq 1 40); do
+        out="$(api connections | jq -r --arg h "$host" \
+            '[.connections[]? | select(.metadata.host == $h)] | sort_by(.start) | last | .chains[0] // empty')"
+        [[ -n "$out" ]] && break
+        sleep 0.25
     done
-fi
-mkdir -p /etc/warp-manager
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    sleep 1
+    echo "${out:-none}"
+}
+SELECTED='https://speed.cloudflare.com/__down?bytes=400000'
+OTHER='https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.js'
+
+port_of() { tr -d '\r' <"$1" | sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=.*:\([0-9]*\)[[:space:]]*$/\1/p' | head -n1; }
+host_of() { tr -d '\r' <"$1" | sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*\(.*\):[0-9]*[[:space:]]*$/\1/p' | head -n1; }
+block() {   # <host> <port>
+    local a
+    nft add table inet e2eblock
+    nft add chain inet e2eblock out '{ type filter hook output priority 10; }'
+    for a in $(getent ahostsv4 "$1" | awk '{ print $1 }' | sort -u); do
+        nft add rule inet e2eblock out ip daddr "$a" udp dport "$2" drop
+    done
+}
+block_server() {   # <vpn-name>
+    local host port
+    read -r host port <<<"$(jq -r --arg t "$1" '.endpoints[] | select(.tag==$t) | "\(.peers[0].address) \(.peers[0].port)"' /etc/warp-manager/engine.json)"
+    block "$host" "$port"
+}
+unblock() { nft delete table inet e2eblock 2>/dev/null; return 0; }
+# a server that comes back needs a new handshake, so give it a few rounds
+until_server() { local i; for i in $(seq 1 12); do health; [[ "$(now)" == vpn-* ]] && return; sleep 5; done; }
+
+mkdir -p "$DIR" /etc/warp-manager
+last="${FILES[${#FILES[@]}-1]}"
+for f in "${FILES[@]}"; do [[ "$f" == "$last" ]] || cp "$f" "$DIR/"; done
 printf 'cloudflare-dash\ngithub\n' >/etc/warp-manager/enabled.list
-printf 'cloudflare.com\n' >/etc/warp-manager/custom.domains
+printf 'speed.cloudflare.com\n' >/etc/warp-manager/custom.domains
 
 group "install"
-bash "$SRC/install.sh" >/tmp/install.log 2>&1
+bash "$SRC/install.sh" </dev/null >/tmp/install.log 2>&1
 is "installer succeeds" "0" "$?"
 is "redirect is on" "on" "$(rules)"
+if [[ -n "$KEYFILE" ]]; then
+    is "without a key no server is loaded" "0 none" "$(loaded) $(now)"
+    wm key <"$KEYFILE" >/tmp/key.log 2>&1
+    is "the key is accepted" "0" "$?"
+fi
+is "every file in the folder is loaded" "$(( ${#FILES[@]} - 1 ))" "$(loaded)"
+
+group "servers"
+wm servers >/tmp/servers.log 2>&1
+cat /tmp/servers.log
+marked() { awk '$1 == "*" && / ms$/ { print $2 }' /tmp/servers.log; }
+# the one in use is at most the switching tolerance (50 ms) behind the fastest
+near_fastest() {
+    awk '/ ms$/ { t = $(NF-1); if (best == "") best = t; if ($1 == "*") used = t }
+         END { print (used != "" && used <= best + 50) ? "yes" : "no" }' /tmp/servers.log
+}
+is "one server is in use" "vpn" "$(kind "$(now)")"
+is "it is the one marked" "vpn-$(marked)" "$(now)"
+is "and it is (close to) the fastest" "yes" "$(near_fastest)"
 
 group "routing (real traffic of this machine)"
-is "a selected domain exits through WARP" "on" "$(warp_of https://cloudflare.com/cdn-cgi/trace)"
-is "anything else stays direct" "off" "$(warp_of https://www.cloudflare.com/cdn-cgi/trace)"
+is "a selected domain goes through the server in use" "$(now)" "$(via "$SELECTED")"
+is "anything else goes direct" "direct" "$(via "$OTHER")"
+is "the SOCKS port follows the same rules" "$(now)" "$(via "$SELECTED" -x socks5h://127.0.0.1:47930)"
 is "other sites still work" "200" "$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' https://example.com/)"
-is "the SOCKS port routes too" "on" "$(warp_of -x socks5h://127.0.0.1:47930 https://cloudflare.com/cdn-cgi/trace)"
 
-group "service test"
-wm test >/tmp/test.log 2>&1
-is "the test runs" "0" "$?"
+group "a new file in the folder"
+cp "$last" "$DIR/"
+health
+is "is picked up by itself" "${#FILES[@]}" "$(loaded)"
+wm servers >/tmp/servers.log 2>&1
+cat /tmp/servers.log
+is "the fastest of the new list is in use" "yes" "$(near_fastest)"
+
+group "a server dies"
+before="$(now)"
+block_server "$before"
+health
+is "another one takes over" "vpn changed" "$(kind "$(now)") $([[ "$(now)" != "$before" ]] && echo changed || echo same)"
+is "selected traffic goes through it" "$(now)" "$(via "$SELECTED")"
+
+group "all servers die"
+unblock
+for f in "$DIR"/*.conf; do block "$(host_of "$f")" "$(port_of "$f")"; done
+health; health
+is "selected services go direct" "direct" "$(now)"
+is "and keep working" "direct" "$(via "$SELECTED")"
+unblock
+until_server
+is "a server that is back is used again" "vpn" "$(kind "$(now)")"
+
+group "service test and Gemini"
+wm test cloudflare-dash >/tmp/test.log 2>&1
+is "the service test runs" "0" "$?"
 cat /tmp/test.log
-
-group "gemini"
 wm gemini >/tmp/gemini.log 2>&1
-is "every exit gets a verdict" "3" "$(grep -cE '^ +(direct|account [0-9]) +(open|closed|unknown|unreachable)' /tmp/gemini.log)"
 cat /tmp/gemini.log
-is "no temporary engine is left behind" "1" "$(pgrep -fc 'sing-box.* run -c')"
-
-group "failover"
-p1=/var/lib/warp-manager/accounts/1/wgcf-profile.conf
-p2=/var/lib/warp-manager/accounts/2/wgcf-profile.conf
-cp "$p1" /tmp/p1; cp "$p2" /tmp/p2
-badkey() { head -c32 /dev/urandom | base64; }
-sed -i "s|^PrivateKey.*|PrivateKey = $(badkey)|" "$p1"
-wm apply >/dev/null 2>&1
-wm health >/dev/null 2>&1
-is "a dead account is left for a working one" "warp-2" "$(now)"
-is "traffic still exits through WARP" "on" "$(warp_of https://cloudflare.com/cdn-cgi/trace)"
-sed -i "s|^PrivateKey.*|PrivateKey = $(badkey)|" "$p2"
-wm apply >/dev/null 2>&1
-wm health >/dev/null 2>&1; wm health >/dev/null 2>&1
-is "with none working, services go direct" "direct" "$(now)"
-is "and keep working" "off" "$(warp_of https://cloudflare.com/cdn-cgi/trace)"
-cp /tmp/p1 "$p1"; cp /tmp/p2 "$p2"
-wm apply >/dev/null 2>&1; wm health >/dev/null 2>&1
-is "a recovered account is used again" "on" "$(warp_of https://cloudflare.com/cdn-cgi/trace)"
+is "Gemini is tried both ways" "2" "$(grep -cE '^ +(direct|server .* \(in use\)) +(open|closed|unknown|unreachable)' /tmp/gemini.log)"
 
 group "fail-open"
 pid="$(pgrep -f 'sing-box.* run -c' | head -n1)"
 kill -STOP "$pid"
-wm health >/dev/null 2>&1
+health
 is "a hung engine is replaced" "yes" "$([[ "$(pgrep -f 'sing-box.* run -c' | head -n1)" != "$pid" ]] && echo yes || echo no)"
 is "the internet still works" "200" "$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' https://example.com/)"
-wm health >/dev/null 2>&1
+health
 is "and the redirect comes back" "on" "$(rules)"
 systemctl stop warp-manager.service
 is "stopping the engine removes the redirect" "off" "$(rules)"
-is "traffic is direct then" "off" "$(warp_of https://cloudflare.com/cdn-cgi/trace)"
+is "traffic is direct then" "200" "$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' https://example.com/)"
 systemctl start warp-manager.service
 
-if [[ -n "${WM_E2E_CLIENT_WAIT:-}" ]]; then
-    group "waiting for the client test"
-    wm apply >/dev/null 2>&1
-    touch /tmp/client-ready
-    for _ in $(seq 1 120); do [[ -f /tmp/client-done ]] && break; sleep 1; done
-    is "client packets reached the redirect" "yes" \
-        "$(nft list chain inet warpmgr from_clients | grep -q 'tcp dport.*packets [1-9]' && echo yes || echo no)"
-fi
+group "install again, then uninstall"
+bash "$SRC/install.sh" </dev/null >/tmp/install2.log 2>&1
+is "installing over itself succeeds" "0 ${#FILES[@]}" "$? $(loaded)"
+is "the selection is kept" "cloudflare-dash,github" "$(paste -sd, /etc/warp-manager/enabled.list)"
+printf '3\n\n0\n' | wm >/tmp/menu.log 2>&1
+is "the menu opens the server list" "yes" "$(grep -q '\* = in use' /tmp/menu.log && echo yes || echo no)"
+wm uninstall >/tmp/uninstall.log 2>&1
+is "uninstall removes the program" "off gone" "$(rules) $([[ -e /usr/local/bin/wm ]] && echo there || echo gone)"
+is "your server files stay" "${#FILES[@]}" "$(find "$DIR" -name '*.conf' | wc -l | tr -d ' ')"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

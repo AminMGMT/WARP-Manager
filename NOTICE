@@ -5,5 +5,5 @@ Released under the MIT License. See the LICENSE file for details.
 
 Acknowledgement
 ---------------
-WARP account registration uses wgcf (https://github.com/ViRb3/wgcf), which is
-downloaded at runtime to create the WireGuard profile. Thanks to its authors.
+The engine is sing-box (https://github.com/SagerNet/sing-box), which is
+downloaded at install time. Thanks to its authors.

@@ -26,9 +26,7 @@ WantedBy=multi-user.target
 EOF
     _timer_unit warp-manager-health "health" "OnBootSec=40" "OnUnitActiveSec=30" "AccuracySec=5"
     _timer_unit warp-manager-daily  "daily"  "OnCalendar=daily" "RandomizedDelaySec=1h" "Persistent=true"
-    # started by the health check when no loaded account opens Gemini
-    printf '[Unit]\nDescription=WARP Manager Gemini search\n\n[Service]\nType=oneshot\nExecStart=%s gemini find\n' \
-        "$WM_CMD" >"$WM_SYSTEMD_DIR/warp-manager-gemini.service"
+    rm -f "$WM_SYSTEMD_DIR/warp-manager-gemini.service"      # from version 2
     systemctl daemon-reload
     systemctl enable "$WM_SERVICE" >/dev/null 2>&1
     systemctl enable --now warp-manager-health.timer warp-manager-daily.timer >/dev/null 2>&1
@@ -57,13 +55,17 @@ hook_down() { require_root; redirect_down; }
 daily_run() {
     require_root
     rulesets_refresh                             # the engine reloads changed files itself
-    [[ "$(conf_get auto_apply 0)" == 1 ]] && test_all apply
+    # server names are resolved when the engine starts: if one stopped answering,
+    # a restart picks up its new address
+    local loaded answering
+    loaded="$(jq '.endpoints | length' "$WM_ENGINE_CONF" 2>/dev/null)"
+    answering="$(servers_measure | grep -c .)"
+    (( answering < ${loaded:-0} )) && systemctl restart "$WM_SERVICE"
     return 0
 }
 
 stop_all() {
     require_root
-    systemctl stop warp-manager-gemini.service >/dev/null 2>&1
     systemctl disable --now warp-manager-health.timer warp-manager-daily.timer "$WM_SERVICE" >/dev/null 2>&1
     redirect_down
 }
@@ -71,7 +73,7 @@ stop_all() {
 uninstall_all() {
     require_root
     stop_all
-    rm -f "$WM_SYSTEMD_DIR/$WM_SERVICE" "$WM_SYSTEMD_DIR"/warp-manager-{health,daily}.{service,timer} "$WM_SYSTEMD_DIR/warp-manager-gemini.service"
+    rm -f "$WM_SYSTEMD_DIR/$WM_SERVICE" "$WM_SYSTEMD_DIR"/warp-manager-{health,daily}.{service,timer}
     systemctl daemon-reload
     rm -f /usr/local/bin/wm /usr/local/bin/warp-manager "$WM_LOG"
     rm -rf "$WM_CONF_DIR" "$WM_STATE_DIR" "$WM_BIN_DIR" "$WM_ROOT" "$WM_ROOT.v1"
@@ -85,12 +87,8 @@ v1_present() {
 
 # copies only; version 1 keeps running
 v1_import_data() {
-    local old="$WM_STATE_DIR/wgcf" shipped="$1" f name
+    local shipped="$1" f name
     ensure_dirs
-    if [[ -s "$old/wgcf-profile.conf" && -s "$old/wgcf-account.toml" ]] && (( $(account_count) == 0 )); then
-        mkdir -p "$(account_dir 1)" && cp "$old/wgcf-account.toml" "$old/wgcf-profile.conf" "$(account_dir 1)/" \
-            && chmod 700 "$(account_dir 1)" && log_info "Kept the existing WARP account as account 1."
-    fi
     # services you added yourself move next to your settings
     for f in "$WM_ROOT"/data/providers/*.conf; do
         [[ -f "$f" ]] || continue

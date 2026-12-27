@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Copy your choices to another server: services, own domains, client-traffic mode
-# and WARP+ key. Accounts and test results stay per server (they depend on its IP).
+# Copy your choices to another server: services, own domains and client-traffic
+# mode. Server files and keys are never part of a code.
 # Same "WMP1" format as version 1, so old codes still import.
 
 _preset_section() {   # <file> <section>
@@ -11,21 +11,18 @@ _preset_section() {   # <file> <section>
     ' "$1" | tr -d '\r'
 }
 
-preset_payload() {   # [nolicense]
-    local key val
+preset_payload() {
+    local val
     printf '# warp-manager preset v1\n\n[settings]\n'
-    for key in forward_mode license_key; do
-        [[ "${1:-}" == nolicense && "$key" == license_key ]] && continue
-        val="$(conf_get "$key")"
-        [[ -n "$val" ]] && printf '%s=%s\n' "$key" "$val"
-    done
+    val="$(conf_get forward_mode)"
+    [[ -n "$val" ]] && printf 'forward_mode=%s\n' "$val"
     printf '\n[services]\n'; services_selected | sort
     printf '\n[custom-domains]\n'; custom_domains
 }
 
-preset_export() {   # [nolicense] -> one-line code (encoded, not encrypted)
+preset_export() {   # -> one-line code (encoded, not encrypted)
     local tmp; tmp="$(mktemp)" || return 1
-    preset_payload "${1:-}" >"$tmp"
+    preset_payload >"$tmp"
     printf 'WMP1.%s.%s\n' "$(gzip -9 -c "$tmp" | base64 | tr -d '\n\r ')" "$(cksum <"$tmp" | awk '{print $1}')"
     rm -f "$tmp"
 }
@@ -52,8 +49,6 @@ preset_import() {   # <code or file>
         case "$line" in
             forward_mode=off|forward_mode=auto|forward_mode=vpn|forward_mode=all)
                 conf_set forward_mode "${line#*=}" ;;
-            license_key=*)
-                wm_license_ok "${line#*=}" && conf_set license_key "${line#*=}" ;;
         esac
     done < <(_preset_section "$tmp" settings)
 
