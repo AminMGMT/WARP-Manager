@@ -199,12 +199,15 @@ custom_wg_import_file() {
 WM_WG_EXIT_IP_CACHE="${WM_STATE_DIR}/wg-exit-ip"
 WM_WG_EXIT_IP_TTL="${WM_EXIT_IP_TTL:-120}"
 
-# Query the REAL exit IP through the active custom WireGuard outbound via the
-# loopback-only SOCKS5 probe inbound (WM_PROBE_PORT). Never returns the endpoint hostname.
+# Query the REAL exit IP and country through the active custom WireGuard outbound
+# via the loopback-only SOCKS5 probe inbound (WM_PROBE_PORT) using ip-api.com.
 custom_wg_trace_ip() {
-    local port="${WM_PROBE_PORT:-47920}" out=""
-    out="$(curl -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 "${CF_TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}" 2>/dev/null \
-        | awk -F= '/^ip=/{ip=$2} /^loc=/{loc=$2} END{if(ip!=""){ if(loc!="") printf "%s (%s)",ip,loc; else printf "%s",ip }}')"
+    local port="${WM_PROBE_PORT:-47920}" out="" raw=""
+    raw="$(curl -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 \
+        "http://ip-api.com/json/?fields=status,countryCode,query" 2>/dev/null)"
+    if [[ -n "$raw" ]]; then
+        out="$(printf '%s' "$raw" | jq -r 'if .status=="success" and (.query//"")!="" then "\(.query) (\(.countryCode // "?"))" else empty end' 2>/dev/null)"
+    fi
     if [[ -z "$out" ]]; then
         out="$(curl -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 "https://api.ipify.org" 2>/dev/null | tr -d '[:space:]')"
     fi
