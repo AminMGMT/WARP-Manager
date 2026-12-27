@@ -64,6 +64,33 @@ daily_run() {
     return 0
 }
 
+WM_UPDATE_URL="${WM_UPDATE_URL:-https://github.com/AminMGMT/WARP-Manager/archive/refs/heads/main.tar.gz}"
+
+# fetch the latest version from GitHub and run its installer over this one
+update_run() {   # [menu: open the new version's menu afterwards]
+    require_root
+    local tmp src f back="${1:-}"
+    tmp="$(mktemp -d)" || return 1
+    log_step "Downloading the latest version..."
+    if ! curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 -o "$tmp/wm.tar.gz" "$WM_UPDATE_URL" \
+       || ! tar -xzf "$tmp/wm.tar.gz" -C "$tmp"; then
+        rm -rf "$tmp"; log_error "Could not download the update. Nothing was changed."; return 1
+    fi
+    src="$(echo "$tmp"/*/)"; src="${src%/}"
+    for f in "$src/install.sh" "$src/bin/wm" "$src"/lib/*.sh; do
+        [[ -f "$f" ]] && bash -n "$f" 2>/dev/null \
+            || { rm -rf "$tmp"; log_error "The download is incomplete or damaged. Nothing was changed."; return 1; }
+    done
+    if diff -rq "$src/bin" "$WM_ROOT/bin" >/dev/null 2>&1 && diff -rq "$src/lib" "$WM_ROOT/lib" >/dev/null 2>&1 \
+       && diff -rq "$src/data" "$WM_ROOT/data" >/dev/null 2>&1; then
+        rm -rf "$tmp"; log_info "You already have the latest version."; return 0
+    fi
+    # the installer replaces the files that are running now, so hand over to it
+    exec bash -c 'WM_UPDATING=1 bash "$1/install.sh"; rc=$?; rm -rf "$2"
+        [ "$rc" = 0 ] && [ "$3" = menu ] && [ -t 0 ] && [ -t 1 ] && exec /usr/local/bin/wm
+        exit "$rc"' wm-update "$src" "$tmp" "$back"
+}
+
 stop_all() {
     require_root
     systemctl disable --now warp-manager-health.timer warp-manager-daily.timer "$WM_SERVICE" >/dev/null 2>&1

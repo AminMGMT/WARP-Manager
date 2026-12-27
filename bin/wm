@@ -9,22 +9,31 @@ for lib in env catalog servers engine redirect health svctest gemini dns preset 
     source "$WM_ROOT/lib/$lib.sh"
 done
 
-usage() {
+usage() {   # the same groups, in the same order, as the menu
     cat <<'EOF'
 Usage: wm [command]           (no command opens the menu)
 
-  status                      engine, redirect and the server in use
-  servers                     ping of every server and which one is in use
-  key                         your WireGuard private key, for files without one
-  apply                       rebuild the config and restart (old one kept if invalid)
-  service on|off <id>         select or deselect a service
-  service list                selected services
-  domain add|del <domain>     your own domains
-  test [<id|domain>]          compare direct and through the server
-  gemini                      does Gemini open directly and through the server?
-  dns [address...]            which DNS servers answer for Gemini, and does it open
-  preset export | preset import <code|file>
-  uninstall
+Routing
+  service list                        selected services
+  service on|off <id>                 select or deselect a service
+  domain list | add <d> | del <d>     your own domains
+  clients [auto|vpn|all|off]          whose traffic is redirected
+  preset export | import <code|file>  copy your choices to another server
+
+Servers
+  servers                             ping of every server, which one is in use
+  key                                 your private key, for files without one
+
+Checks
+  status                              engine, redirect and the server in use
+  test [<id|domain>]                  compare direct and through your server
+  gemini                              does Gemini open?
+  dns [address...]                    which DNS servers answer for Gemini
+
+System
+  apply                               rebuild and restart (old config kept if invalid)
+  update                              get the latest version from GitHub
+  uninstall                           remove the program
 EOF
 }
 
@@ -51,6 +60,12 @@ case "${1:-}" in
             del) domain_del "${3:-}"; hint_apply ;;
             *)   custom_domains ;;
         esac ;;
+    clients)
+        case "${2:-}" in
+            "")               forward_mode; echo ;;
+            auto|vpn|all|off) require_root; conf_set forward_mode "$2"; hint_apply ;;
+            *)                usage; exit 1 ;;
+        esac ;;
     test)     require_root; test_services "${2:-}" ;;
     gemini)   gemini_report ;;
     dns)      shift; dns_check "$@" ;;
@@ -61,6 +76,7 @@ case "${1:-}" in
             import) preset_import "${3:-}" && hint_apply ;;
             *)      usage; exit 1 ;;
         esac ;;
+    update)   update_run ;;
     uninstall) uninstall_all ;;
     hook)
         case "${2:-}" in up) hook_up ;; down) hook_down ;; *) exit 1 ;; esac ;;

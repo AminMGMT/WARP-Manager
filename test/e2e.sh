@@ -152,11 +152,45 @@ is "stopping the engine removes the redirect" "off" "$(rules)"
 is "traffic is direct then" "200" "$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' https://example.com/)"
 systemctl start warp-manager.service
 
+group "a connection with no readable domain"
+chain_of() {   # <destination address> -> the exit the engine used for it
+    printf 'header = "Authorization: Bearer %s"\n' "$(cat /var/lib/warp-manager/api.secret)" \
+        | curl -s -K - http://127.0.0.1:47950/connections \
+        | jq -r --arg ip "$1" '[.connections[] | select(.metadata.destinationIP == $ip) | .chains[-1] + " " + .chains[0]] | first // "none"'
+}
+send_unreadable() {   # <address>: a UDP 443 datagram no sniffer understands
+    python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.sendto(b"\xc0\xfa\xce\xb0\x02" + b"\x00" * 1200, (sys.argv[1], 443)); time.sleep(3)' "$1" &
+    sleep 1.5
+}
+wm service on instagram >/dev/null 2>&1; wm apply >/tmp/apply.log 2>&1
+is "the Meta address rule is loaded" "1" "$(jq '[.route.rules[] | select(has("ip_cidr") and .outbound == "exit")] | length' /etc/warp-manager/engine.json)"
+send_unreadable 157.240.22.63
+is "to a Meta address: through the server" "yes" "$(chain_of 157.240.22.63 | grep -q 'vpn-' && echo yes || chain_of 157.240.22.63)"
+send_unreadable 93.184.215.14
+is "to any other address: direct" "direct direct" "$(chain_of 93.184.215.14)"
+wait
+wm service off instagram >/dev/null 2>&1; wm apply >/dev/null 2>&1
+
+group "update"
+pack() { tar -czf "$1" -C /tmp/release WARP-Manager-main; }
+mkdir -p /tmp/release/WARP-Manager-main
+cp -R "$SRC/bin" "$SRC/lib" "$SRC/data" "$SRC/install.sh" /tmp/release/WARP-Manager-main/
+pack /tmp/same.tgz
+is "nothing new: nothing is installed" "0 1" \
+   "$(WM_UPDATE_URL=file:///tmp/same.tgz wm update >/tmp/update.log 2>&1; echo "$? $(grep -c 'already have the latest' /tmp/update.log)")"
+echo '# newer release' >>/tmp/release/WARP-Manager-main/lib/env.sh
+pack /tmp/newer.tgz
+WM_UPDATE_URL=file:///tmp/newer.tgz wm update </dev/null >/tmp/update.log 2>&1
+is "a newer version installs itself" "0 1" "$? $(grep -c '# newer release' /opt/warp-manager/lib/env.sh)"
+is "and keeps the servers and the selection" "${#FILES[@]} cloudflare-dash,github" "$(loaded) $(paste -sd, /etc/warp-manager/enabled.list)"
+
 group "install again, then uninstall"
 bash "$SRC/install.sh" </dev/null >/tmp/install2.log 2>&1
 is "installing over itself succeeds" "0 ${#FILES[@]}" "$? $(loaded)"
 is "the selection is kept" "cloudflare-dash,github" "$(paste -sd, /etc/warp-manager/enabled.list)"
-printf '3\n\n0\n' | wm >/tmp/menu.log 2>&1
+printf '5\n\n0\n' | wm >/tmp/menu.log 2>&1
 is "the menu opens the server list" "yes" "$(grep -q '\* = in use' /tmp/menu.log && echo yes || echo no)"
 wm uninstall >/tmp/uninstall.log 2>&1
 is "uninstall removes the program" "off gone" "$(rules) $([[ -e /usr/local/bin/wm ]] && echo there || echo gone)"

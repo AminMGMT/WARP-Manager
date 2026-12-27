@@ -54,6 +54,8 @@ Debian/Ubuntu (or dnf-based), with systemd:
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/AminMGMT/WARP-Manager/main/setup.sh)"
 ```
 
+Later, update with `sudo wm update` (or `u` in the menu).
+
 Or from a clone of this repository:
 
 ```bash
@@ -61,8 +63,7 @@ sudo bash install.sh
 ```
 
 A new install selects a few AI services (Google AI, ChatGPT, Claude, Grok,
-Perplexity, Copilot). Run the same command again to update. An update keeps your
-services, own domains and settings.
+Perplexity, Copilot). An update keeps your services, own domains and settings.
 
 ## How it works
 
@@ -78,6 +79,9 @@ services, own domains and settings.
 - **Transparent mode:** TCP 80/443 and UDP 443 (QUIC) of the server, and of VPN
   clients or proxy containers, is redirected with nftables. The redirect only
   exists while the engine is running.
+- **Meta apps:** selecting Instagram, Facebook, WhatsApp or Threads also sends
+  Meta's own IP ranges through the server, for connections whose domain cannot
+  be read.
 - **IPv6:** Surfshark files carry IPv4 only. With such servers the server's and
   clients' IPv6 web connections are refused at the firewall, so apps use IPv4 at
   once.
@@ -98,23 +102,28 @@ in use.
 then opens Gemini at the address each one returned. It only reports. A normal DNS
 server cannot unblock Gemini: Google decides by the address the connection comes from.
 
-## Commands
+## Menu and commands
 
-`sudo wm` opens the menu.
+`sudo wm` opens the menu. It and the command line use the same four groups.
 
-| Command | What it does |
-|---|---|
-| `wm status` | engine, redirect and the server in use |
-| `wm servers` | delay of every server, and which one is in use |
-| `wm key` | your private key, for files without one |
-| `wm service on openai` / `off` | select a service (then `wm apply`) |
-| `wm domain add example.com` | your own domain |
-| `wm test [id or domain]` | how a service answers directly and through the server |
-| `wm gemini` | does Gemini open directly and through the server |
-| `wm dns [address...]` | which DNS servers answer for Gemini, and does it open |
-| `wm apply` | rebuild and restart (the old config is kept if the new one is invalid) |
-| `wm preset export` / `import CODE` | copy your choices to another server |
-| `wm uninstall` | remove the program (your server files stay) |
+| Group | Menu | Command | What it does |
+|---|---|---|---|
+| Routing | 1 Services | `wm service list` / `on openai` / `off openai` | what goes through your server |
+| | 2 Own domains | `wm domain list` / `add example.com` / `del example.com` | your own domains |
+| | 3 Client traffic | `wm clients [auto\|vpn\|all\|off]` | whose traffic is redirected |
+| | 4 Presets | `wm preset export` / `import CODE` | copy your choices to another server |
+| Servers | 5 Server list | `wm servers` | delay of every server, and which one is in use |
+| | 6 Private key | `wm key` | your private key, for files without one |
+| Checks | (top of the menu) | `wm status` | engine, redirect and the server in use |
+| | 7 Test services | `wm test [id or domain]` | a service, directly and through your server |
+| | 8 Gemini | `wm gemini` | does Gemini open |
+| | 9 DNS | `wm dns [address...]` | which DNS servers answer for Gemini |
+| System | r Restart | `wm apply` | rebuild and restart (old config kept if the new one is invalid) |
+| | u Update | `wm update` | get the latest version and install it |
+| | x Uninstall | `wm uninstall` | remove the program (your server files stay) |
+
+After changing something on the command line, run `wm apply`. The menu does it
+by itself.
 
 Services you define yourself go in `/etc/warp-manager/providers/<id>.conf`
 (`id=`, `name=`, `domains=`, optionally `category=` for a geosite list and `url=`

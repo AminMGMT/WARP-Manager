@@ -54,6 +54,18 @@ services_selected() {
     return 0
 }
 
+# address ranges of a service that names one (network=<id>), for connections
+# whose domain cannot be read
+service_networks() {   # <id>
+    local net line
+    net="$(prov_field "$1" network)"
+    wm_is_id "$net" && [[ -f "$WM_ROOT/data/networks/$net.txt" ]] || return 0
+    while read -r line; do
+        [[ "$line" =~ ^[0-9a-fA-F.:]+/[0-9]{1,3}$ ]] && printf '%s\n' "$line"
+    done < <(tr -d '\r' <"$WM_ROOT/data/networks/$net.txt")
+    return 0
+}
+
 # --- own domains ----------------------------------------------------------
 domain_clean() {   # accepts a URL, prints the bare host; fails if it is not a domain
     local d="$1"

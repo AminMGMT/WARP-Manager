@@ -83,4 +83,5 @@ else
 fi
 
 log_info "Done. Open the menu with: sudo wm"
-if [[ -t 0 && -t 1 ]]; then exec /usr/local/bin/wm; fi
+# "wm update" decides for itself what happens next
+if [[ -t 0 && -t 1 && -z "${WM_UPDATING:-}" ]]; then exec /usr/local/bin/wm; fi

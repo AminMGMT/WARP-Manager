@@ -190,6 +190,17 @@ is "servers with IPv6 refuse nothing" "0" "$(q '[.route.rules[] | select(.ip_ver
 FILLED="$S"; new_folder; engine_config >"$SB/c.json"; S="$FILLED"; conf_set servers_dir "$S"
 is "without servers there is no tunnel and nothing is refused" "0" "$(q '[.endpoints[], (.outbounds[] | select(.tag!="direct")), (.route.rules[] | select(.outbound=="exit" or .action=="reject"))] | length')"
 
+# a service with its own networks is also matched by address
+service_enable instagram; engine_config >"$SB/ig.json"; service_disable instagram
+g() { jq -r "$1" "$SB/ig.json"; }
+is "Meta's addresses go through the server" "exit" \
+   "$(g '.route.rules[] | select((.ip_cidr // []) | index("157.240.0.0/16")) | select(.action != "reject") | .outbound')"
+is "and the rule comes after the domain rules" "true" "$(g '.route.rules[-1] | has("ip_cidr")')"
+is "Instagram includes the Facebook servers its app uses" "exit" \
+   "$(g '.route.rules[] | select((.domain // []) | index("fbcdn.net")) | select(.outbound) | .outbound')"
+is "no address rules without such a service" "0" "$(engine_config | jq '[.route.rules[] | select(has("ip_cidr"))] | length')"
+is "every listed range is well formed" "$(grep -vc '^#' "$WM_ROOT/data/networks/meta.txt")" "$(service_networks meta | grep -c /)"
+
 # the firewall follows what the engine config says about IPv6
 cp "$SB/c.json" "$WM_ENGINE_CONF"; no_ "servers with IPv6: nothing to refuse" _ipv4_only_tunnel
 wg us-nyc "$K1" us-nyc.prod.surfshark.com:51820
@@ -325,9 +336,46 @@ yes_ "your own provider is kept" test -f "$WM_CONF_DIR/providers/homemade.conf"
 is "shipped providers are not copied" "2" "$(ls "$WM_CONF_DIR/providers" | wc -l | tr -d ' ')"
 is "the old generated entry is dropped" "homemade,openai" "$(services_selected | paste -sd, -)"
 
+group "update"
+pack() {   # <name of a folder under $SB/release> -> a tarball shaped like GitHub's
+    tar -czf "$SB/$1.tgz" -C "$SB/release/$1" WARP-Manager-main
+}
+release() {   # <name>: a copy of the installed version with an installer that only notes it ran
+    local d="$SB/release/$1/WARP-Manager-main"
+    mkdir -p "$d" && cp -R "$WM_ROOT/bin" "$WM_ROOT/lib" "$WM_ROOT/data" "$d/"
+    printf 'echo ran >>"%s"\n' "$SB/updated" >"$d/install.sh"
+}
+# "downloading" copies the file named in the URL
+fetch() { local out="" url=""; while (($#)); do case "$1" in -o) out="$2"; shift ;; file://*) url="${1#file://}" ;; esac; shift; done
+          cp "$url" "$out" 2>/dev/null; }
+update_to() { ( curl() { fetch "$@"; }; WM_UPDATE_URL="file://$SB/$1.tgz"; update_run ) 2>&1; }
+release same; pack same
+release newer; echo '# newer' >>"$SB/release/newer/WARP-Manager-main/lib/env.sh"; pack newer
+release broken; echo 'if then' >>"$SB/release/broken/WARP-Manager-main/lib/env.sh"; pack broken
+: >"$SB/updated"
+yes_ "the same version is not installed again" grep -q 'already have the latest' <<<"$(update_to same)"
+is "and no installer runs" "0" "$(grep -c . "$SB/updated")"
+update_to newer >/dev/null; is "a newer one runs its installer" "1" "$(grep -c . "$SB/updated")"
+no_ "a damaged download is refused" update_to broken
+no_ "so is a failed download" update_to nothing
+is "without running anything" "1" "$(grep -c . "$SB/updated")"
+
 group "menu"
 out="$(printf '' | ( engine_active() { return 1; }; redirect_installed() { return 1; }; exit_trace() { :; }; api_now() { :; }; menu_main ) 2>&1; echo "rc=$?")"
 is "no input ends the menu instead of looping" "rc=0" "$(tail -n1 <<<"$out")"
+menu() {   # <keys> -> everything the menu printed, without a server
+    printf "$1" | ( engine_active() { return 1; }; redirect_installed() { return 1; }; exit_trace() { :; }
+                    api_now() { :; }; require_root() { :; }; clear() { :; }; menu_main ) 2>&1
+}
+out="$(menu '0\n')"
+is "the main screen is grouped" "Routing Servers Checks System" \
+   "$(grep -xE ' (Routing|Servers|Checks|System)' <<<"$out" | tr -d ' ' | paste -sd' ' -)"
+for key in 1 2 3 4; do
+    is "screen $key goes back with Enter and with 0" "3" "$(grep -c '^ WARP Manager' <<<"$(menu "$key\n\n$key\n0\n0\n")" | awk '{ print ($1 >= 3) ? 3 : $1 }')"
+done
+usage_of="$(sed -n '/^usage()/,/^}/p' "$WM_ROOT/bin/wm")"
+is "the command help uses the same groups" "Routing Servers Checks System" \
+   "$(grep -xE '(Routing|Servers|Checks|System)' <<<"$usage_of" | paste -sd' ' -)"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -64,7 +64,8 @@ rulesets_refresh() {
 # --- config ---------------------------------------------------------------
 # what is selected, as "<kind> <value>" lines:
 #   dom = domain through the VPN, pri = the same and it beats the YouTube
-#   carve-out, cat = geosite category through the VPN
+#   carve-out, cat = geosite category through the VPN, ip = address range
+#   through the VPN
 _engine_selection() {
     local id kind d cat
     while read -r id; do
@@ -77,6 +78,7 @@ _engine_selection() {
         for d in $(prov_field "$id" domains | tr -d '*'); do
             wm_is_domain "$d" && echo "$kind $d"
         done
+        service_networks "$id" | sed 's/^/ip /' 
     done < <(services_selected)
     custom_domains | sed 's/^/dom /'
 }
@@ -100,6 +102,7 @@ engine_config() {   # -> JSON on stdout
         --argjson dom "$(_json_list dom <<<"$sel")" \
         --argjson pri "$(_json_list pri <<<"$sel")" \
         --argjson cat "$(_json_list cat <<<"$sel")" \
+        --argjson ips "$(_json_list ip <<<"$sel")" \
         --argjson has_v6 "$has_v6" \
         --arg rsdir "$WM_RULESET_DIR" --arg active "$active" --arg secret "$secret" \
         --argjson tport "$WM_TPROXY_PORT" --argjson sport "$WM_SOCKS_PORT" \
@@ -127,6 +130,11 @@ engine_config() {   # -> JSON on stdout
         if ($c|length) == 0 or ($vpn|not) then [] else
           v4_first({ rule_set:($c|map("geosite-" + .)) }) +
           [ { rule_set:($c|map("geosite-" + .)), outbound:"exit" } ] end;
+      # by address, for connections whose domain the engine cannot read
+      def via_ips($i):
+        if ($i|length) == 0 or ($vpn|not) then [] else
+          (if $v4 then [ { ip_cidr:$i, ip_version:6, action:"reject" } ] else [] end)
+          + [ { ip_cidr:$i, outbound:"exit" } ] end;
     {
       log: { level:"warn", timestamp:true },
       dns: { servers: [ { type:"local", tag:"local" } ] },
@@ -170,6 +178,7 @@ engine_config() {   # -> JSON on stdout
                 outbound:"direct" } ]
           + via_sets($cat)
           + via($dom)
+          + via_ips($ips)
         ),
         rule_set: ($cat | map({ type:"local", tag:("geosite-" + .), format:"binary",
                                 path:($rsdir + "/geosite-" + . + ".srs") })),
