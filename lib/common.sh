@@ -34,6 +34,7 @@ WM_NFT_TABLE="warp"                                 # table inet warp
 WM_SINGBOX_BIN="/usr/local/bin/sing-box"
 WM_SINGBOX_CONF="${WM_CONF_DIR}/sing-box.json"
 WM_SINGBOX_PORT="47921"                             # local tproxy port (loopback only)
+WM_PROBE_PORT="47920"                               # loopback SOCKS5 probe port for real exit IP
 WM_SINGBOX_VER="1.10.7"                             # pinned; config format is 1.10.x
 WM_MARK_WARP="51888"                                # -> table 51888 -> wgcf (WARP)
 WM_MARK_DIRECT="51889"                              # sing-box direct marker (loop guard)

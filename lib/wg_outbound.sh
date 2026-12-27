@@ -196,12 +196,60 @@ custom_wg_import_file() {
     printf '%s\n' "$fname"
 }
 
+WM_WG_EXIT_IP_CACHE="${WM_STATE_DIR}/wg-exit-ip"
+WM_WG_EXIT_IP_TTL="${WM_EXIT_IP_TTL:-120}"
+
+# Query the REAL exit IP through the active custom WireGuard outbound via the
+# loopback-only SOCKS5 probe inbound (WM_PROBE_PORT). Never returns the endpoint hostname.
+custom_wg_trace_ip() {
+    local port="${WM_PROBE_PORT:-47920}" out=""
+    out="$(curl -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 "${CF_TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}" 2>/dev/null \
+        | awk -F= '/^ip=/{ip=$2} /^loc=/{loc=$2} END{if(ip!=""){ if(loc!="") printf "%s (%s)",ip,loc; else printf "%s",ip }}')"
+    if [[ -z "$out" ]]; then
+        out="$(curl -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 "https://api.ipify.org" 2>/dev/null | tr -d '[:space:]')"
+    fi
+    [[ -z "$out" ]] && out="-"
+    if [[ "$out" != "-" ]]; then
+        mkdir -p "$WM_STATE_DIR" 2>/dev/null || true
+        printf '%s' "$out" >"$WM_WG_EXIT_IP_CACHE" 2>/dev/null || true
+    fi
+    printf '%s\n' "$out"
+}
+
+custom_wg_cache_clear() {
+    rm -f "$WM_WG_EXIT_IP_CACHE" 2>/dev/null || true
+}
+
+custom_wg_cache_refresh_bg() {
+    ( custom_wg_trace_ip >/dev/null 2>&1 & ) >/dev/null 2>&1
+}
+
+_custom_wg_cache_stale() {
+    [[ -s "$WM_WG_EXIT_IP_CACHE" ]] || return 0
+    local age; age=$(( $(date +%s) - $(stat -c %Y "$WM_WG_EXIT_IP_CACHE" 2>/dev/null || echo 0) ))
+    (( age > WM_WG_EXIT_IP_TTL ))
+}
+
+custom_wg_exit_ip_cached() {
+    local a p
+    a="$(custom_wg_active)"
+    p="${WM_CUSTOM_WG_DIR}/${a}"
+    [[ -n "$a" && -s "$p" ]] || { echo "-"; return; }
+    _custom_wg_cache_stale && custom_wg_cache_refresh_bg
+    if [[ -s "$WM_WG_EXIT_IP_CACHE" ]]; then
+        cat "$WM_WG_EXIT_IP_CACHE"
+    else
+        echo "checking..."
+    fi
+}
+
 custom_wg_delete() {
     local fname="$1"
     [[ -n "$fname" ]] || return 1
     rm -f "${WM_CUSTOM_WG_DIR}/${fname}"
     if [[ "$(custom_wg_active)" == "$fname" ]]; then
         conf_set custom_wg_active ""
+        custom_wg_cache_clear
         if [[ "$(egress_mode)" == "wireguard" ]]; then
             local next; next="$(custom_wg_list | head -n1)"
             if [[ -n "$next" ]]; then

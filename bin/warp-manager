@@ -43,7 +43,7 @@ status_line() {
         label="Outbound"
         if [[ -n "$wg_p" && -s "$wg_p" ]]; then
             warp_state="${C_GREEN}● wg${C_RESET}"
-            exit_ip="$(_custom_wg_endpoint_ip "$wg_p")"
+            exit_ip="$(custom_wg_exit_ip_cached)"
         else
             warp_state="${C_RED}○ none${C_RESET}"
             exit_ip="-"
@@ -349,7 +349,12 @@ engine_apply() {
     ipcheck_timer_setup                      # auto exit-IP health check (if enabled)
     autorestart_timer_setup                  # scheduled restart (if enabled)
     rm -f "$WM_WATCHDOG_STATE" 2>/dev/null   # fresh apply clears any fail-open state
-    if [[ "$(egress_mode)" == "warp" ]] && warp_is_enabled; then warp_trace_ip >/dev/null 2>&1 || true; fi
+    if [[ "$(egress_mode)" == "wireguard" ]]; then
+        custom_wg_cache_clear
+        custom_wg_trace_ip >/dev/null 2>&1 || true
+    elif warp_is_enabled; then
+        warp_trace_ip >/dev/null 2>&1 || true
+    fi
 }
 
 apply_pretty() {
