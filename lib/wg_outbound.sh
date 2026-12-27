@@ -199,17 +199,19 @@ custom_wg_import_file() {
 WM_WG_EXIT_IP_CACHE="${WM_STATE_DIR}/wg-exit-ip"
 WM_WG_EXIT_IP_TTL="${WM_EXIT_IP_TTL:-120}"
 
-# Query the REAL exit IP and country through the active custom WireGuard outbound
-# via the loopback-only SOCKS5 probe inbound (WM_PROBE_PORT) using ip-api.com.
+# Query the REAL IPv4 exit IP and country through the active custom WireGuard outbound
+# via the loopback-only SOCKS5 probe inbound (WM_PROBE_PORT).
+# api4.ipify.org is IPv4-only (no AAAA record), so it never leaks an IPv6 address even
+# when curl uses --socks5-hostname on a dual-stack WireGuard tunnel.
 custom_wg_trace_ip() {
-    local port="${WM_PROBE_PORT:-47920}" out="" raw=""
-    raw="$(curl -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 \
-        "http://ip-api.com/json/?fields=status,countryCode,query" 2>/dev/null)"
-    if [[ -n "$raw" ]]; then
-        out="$(printf '%s' "$raw" | jq -r 'if .status=="success" and (.query//"")!="" then "\(.query) (\(.countryCode // "?"))" else empty end' 2>/dev/null)"
-    fi
-    if [[ -z "$out" ]]; then
-        out="$(curl -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 "https://api.ipify.org" 2>/dev/null | tr -d '[:space:]')"
+    local port="${WM_PROBE_PORT:-47920}" ip4="" cc="" out=""
+    ip4="$(curl -4 -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 \
+        "https://api4.ipify.org" 2>/dev/null | tr -d '[:space:]')"
+    if [[ "$ip4" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        cc="$(curl -4 -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 \
+            "http://ip-api.com/json/${ip4}?fields=status,countryCode" 2>/dev/null \
+            | jq -r 'if .status=="success" and (.countryCode//"")!="" then .countryCode else empty end' 2>/dev/null)"
+        [[ -n "$cc" ]] && out="${ip4} (${cc})" || out="${ip4}"
     fi
     [[ -z "$out" ]] && out="-"
     if [[ "$out" != "-" ]]; then
