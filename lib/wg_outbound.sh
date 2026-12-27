@@ -132,6 +132,53 @@ custom_wg_parse_to_json() {
     '
 }
 
+# Extract the endpoint host/IP (without :port) from a WireGuard .conf file.
+_custom_wg_endpoint_ip() {
+    local conf_file="$1" ep=""
+    [[ -s "$conf_file" ]] || return 0
+    ep="$(grep -iE '^[[:space:]]*Endpoint[[:space:]]*=' "$conf_file" 2>/dev/null \
+        | grep -vE '^[[:space:]]*#' | head -n1 | cut -d= -f2- \
+        | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/[[:space:]]*#.*$//')"
+    [[ -z "$ep" ]] && return 0
+    if [[ "$ep" =~ ^\[([^]]+)\]:[0-9]+$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$ep" =~ ^([^:]+):[0-9]+$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%s' "$ep"
+    fi
+}
+
+# Auto-derive a human-readable config name from a WireGuard .conf file:
+# prefer a descriptive comment under [Peer] (e.g. "# US-FREE#6" in ProtonVPN),
+# otherwise fall back to the endpoint IP/host — never a mktemp filename.
+_custom_wg_extract_name() {
+    local conf_file="$1" section="" line comment=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ "$line" =~ ^\[([^]]+)\]$ ]]; then
+            section="${BASH_REMATCH[1],,}"
+            continue
+        fi
+        if [[ "$section" == "peer" && "$line" =~ ^#[[:space:]]*(.+)$ ]]; then
+            local c="${BASH_REMATCH[1]}"
+            # Skip boilerplate comments like "Uncomment the following..." or key=value notes
+            [[ "$c" == *=* ]] && continue
+            [[ "$c" =~ ^([Uu]ncomment|[Dd]elete|[Nn]ote) ]] && continue
+            comment="$c"
+            break
+        fi
+    done <"$conf_file"
+    if [[ -n "$comment" ]]; then
+        printf '%s' "$comment"
+        return 0
+    fi
+    local ip; ip="$(_custom_wg_endpoint_ip "$conf_file")"
+    [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+    printf 'wg-%s' "$(date +%s)"
+}
+
 # Validate and save a WireGuard .conf file into WM_CUSTOM_WG_DIR.
 # Prints the saved filename (basename) on stdout.
 custom_wg_import_file() {
@@ -141,7 +188,7 @@ custom_wg_import_file() {
     mkdir -p "$WM_CUSTOM_WG_DIR"
     chmod 700 "$WM_CUSTOM_WG_DIR" 2>/dev/null || true
     if [[ -z "$name" ]]; then
-        name="$(basename "$src")"
+        name="$(_custom_wg_extract_name "$src")"
     fi
     local fname; fname="$(_custom_wg_sanitize_name "$name")"
     local dest="${WM_CUSTOM_WG_DIR}/${fname}"
@@ -166,12 +213,19 @@ custom_wg_delete() {
     fi
 }
 
-# Short label for the main menu status display.
+# Short label for the main menu status display (includes endpoint IP for WireGuard).
 outbound_label() {
     if [[ "$(egress_mode)" == "wireguard" ]]; then
-        local a; a="$(custom_wg_active)"
-        if [[ -n "$a" && -s "${WM_CUSTOM_WG_DIR}/${a}" ]]; then
-            printf 'WG: %s' "${a%.conf}"
+        local a p ip
+        a="$(custom_wg_active)"
+        p="${WM_CUSTOM_WG_DIR}/${a}"
+        if [[ -n "$a" && -s "$p" ]]; then
+            ip="$(_custom_wg_endpoint_ip "$p")"
+            if [[ -n "$ip" && "$ip" != "${a%.conf}" ]]; then
+                printf 'WG: %s (%s)' "${a%.conf}" "$ip"
+            else
+                printf 'WG: %s' "${a%.conf}"
+            fi
         else
             printf 'WG: (none)'
         fi
