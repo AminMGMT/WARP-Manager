@@ -132,6 +132,53 @@ custom_wg_parse_to_json() {
     '
 }
 
+# Extract the endpoint host/IP (without :port) from a WireGuard .conf file.
+_custom_wg_endpoint_ip() {
+    local conf_file="$1" ep=""
+    [[ -s "$conf_file" ]] || return 0
+    ep="$(grep -iE '^[[:space:]]*Endpoint[[:space:]]*=' "$conf_file" 2>/dev/null \
+        | grep -vE '^[[:space:]]*#' | head -n1 | cut -d= -f2- \
+        | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/[[:space:]]*#.*$//')"
+    [[ -z "$ep" ]] && return 0
+    if [[ "$ep" =~ ^\[([^]]+)\]:[0-9]+$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$ep" =~ ^([^:]+):[0-9]+$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%s' "$ep"
+    fi
+}
+
+# Auto-derive a human-readable config name from a WireGuard .conf file:
+# prefer a descriptive comment under [Peer] (e.g. "# US-FREE#6" in ProtonVPN),
+# otherwise fall back to the endpoint IP/host — never a mktemp filename.
+_custom_wg_extract_name() {
+    local conf_file="$1" section="" line comment=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ "$line" =~ ^\[([^]]+)\]$ ]]; then
+            section="${BASH_REMATCH[1],,}"
+            continue
+        fi
+        if [[ "$section" == "peer" && "$line" =~ ^#[[:space:]]*(.+)$ ]]; then
+            local c="${BASH_REMATCH[1]}"
+            # Skip boilerplate comments like "Uncomment the following..." or key=value notes
+            [[ "$c" == *=* ]] && continue
+            [[ "$c" =~ ^([Uu]ncomment|[Dd]elete|[Nn]ote) ]] && continue
+            comment="$c"
+            break
+        fi
+    done <"$conf_file"
+    if [[ -n "$comment" ]]; then
+        printf '%s' "$comment"
+        return 0
+    fi
+    local ip; ip="$(_custom_wg_endpoint_ip "$conf_file")"
+    [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+    printf 'wg-%s' "$(date +%s)"
+}
+
 # Validate and save a WireGuard .conf file into WM_CUSTOM_WG_DIR.
 # Prints the saved filename (basename) on stdout.
 custom_wg_import_file() {
@@ -141,12 +188,64 @@ custom_wg_import_file() {
     mkdir -p "$WM_CUSTOM_WG_DIR"
     chmod 700 "$WM_CUSTOM_WG_DIR" 2>/dev/null || true
     if [[ -z "$name" ]]; then
-        name="$(basename "$src")"
+        name="$(_custom_wg_extract_name "$src")"
     fi
     local fname; fname="$(_custom_wg_sanitize_name "$name")"
     local dest="${WM_CUSTOM_WG_DIR}/${fname}"
     install -m 600 "$src" "$dest"
     printf '%s\n' "$fname"
+}
+
+WM_WG_EXIT_IP_CACHE="${WM_STATE_DIR}/wg-exit-ip"
+WM_WG_EXIT_IP_TTL="${WM_EXIT_IP_TTL:-120}"
+
+# Query the REAL IPv4 exit IP and country through the active custom WireGuard outbound
+# via the loopback-only SOCKS5 probe inbound (WM_PROBE_PORT).
+# api4.ipify.org is IPv4-only (no AAAA record), so it never leaks an IPv6 address even
+# when curl uses --socks5-hostname on a dual-stack WireGuard tunnel.
+custom_wg_trace_ip() {
+    local port="${WM_PROBE_PORT:-47920}" ip4="" cc="" out=""
+    ip4="$(curl -4 -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 \
+        "https://api4.ipify.org" 2>/dev/null | tr -d '[:space:]')"
+    if [[ "$ip4" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        cc="$(curl -4 -s --socks5-hostname "127.0.0.1:${port}" --connect-timeout 4 --max-time 8 \
+            "http://ip-api.com/json/${ip4}?fields=status,countryCode" 2>/dev/null \
+            | jq -r 'if .status=="success" and (.countryCode//"")!="" then .countryCode else empty end' 2>/dev/null)"
+        [[ -n "$cc" ]] && out="${ip4} (${cc})" || out="${ip4}"
+    fi
+    [[ -z "$out" ]] && out="-"
+    if [[ "$out" != "-" ]]; then
+        mkdir -p "$WM_STATE_DIR" 2>/dev/null || true
+        printf '%s' "$out" >"$WM_WG_EXIT_IP_CACHE" 2>/dev/null || true
+    fi
+    printf '%s\n' "$out"
+}
+
+custom_wg_cache_clear() {
+    rm -f "$WM_WG_EXIT_IP_CACHE" 2>/dev/null || true
+}
+
+custom_wg_cache_refresh_bg() {
+    ( custom_wg_trace_ip >/dev/null 2>&1 & ) >/dev/null 2>&1
+}
+
+_custom_wg_cache_stale() {
+    [[ -s "$WM_WG_EXIT_IP_CACHE" ]] || return 0
+    local age; age=$(( $(date +%s) - $(stat -c %Y "$WM_WG_EXIT_IP_CACHE" 2>/dev/null || echo 0) ))
+    (( age > WM_WG_EXIT_IP_TTL ))
+}
+
+custom_wg_exit_ip_cached() {
+    local a p
+    a="$(custom_wg_active)"
+    p="${WM_CUSTOM_WG_DIR}/${a}"
+    [[ -n "$a" && -s "$p" ]] || { echo "-"; return; }
+    _custom_wg_cache_stale && custom_wg_cache_refresh_bg
+    if [[ -s "$WM_WG_EXIT_IP_CACHE" ]]; then
+        cat "$WM_WG_EXIT_IP_CACHE"
+    else
+        echo "checking..."
+    fi
 }
 
 custom_wg_delete() {
@@ -155,6 +254,7 @@ custom_wg_delete() {
     rm -f "${WM_CUSTOM_WG_DIR}/${fname}"
     if [[ "$(custom_wg_active)" == "$fname" ]]; then
         conf_set custom_wg_active ""
+        custom_wg_cache_clear
         if [[ "$(egress_mode)" == "wireguard" ]]; then
             local next; next="$(custom_wg_list | head -n1)"
             if [[ -n "$next" ]]; then
@@ -166,12 +266,19 @@ custom_wg_delete() {
     fi
 }
 
-# Short label for the main menu status display.
+# Short label for the main menu status display (includes endpoint IP for WireGuard).
 outbound_label() {
     if [[ "$(egress_mode)" == "wireguard" ]]; then
-        local a; a="$(custom_wg_active)"
-        if [[ -n "$a" && -s "${WM_CUSTOM_WG_DIR}/${a}" ]]; then
-            printf 'WG: %s' "${a%.conf}"
+        local a p ip
+        a="$(custom_wg_active)"
+        p="${WM_CUSTOM_WG_DIR}/${a}"
+        if [[ -n "$a" && -s "$p" ]]; then
+            ip="$(_custom_wg_endpoint_ip "$p")"
+            if [[ -n "$ip" && "$ip" != "${a%.conf}" ]]; then
+                printf 'WG: %s (%s)' "${a%.conf}" "$ip"
+            else
+                printf 'WG: %s' "${a%.conf}"
+            fi
         else
             printf 'WG: (none)'
         fi

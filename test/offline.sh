@@ -554,8 +554,8 @@ Endpoint = 37.19.200.1:51820
 PersistentKeepalive = 25
 WGCONF
 
-WG_SAVED="$(custom_wg_import_file "$SB/sample.conf" "US FREE #6")"
-is "sanitizes saved filename" "US-FREE--6.conf" "$WG_SAVED"
+WG_SAVED="$(custom_wg_import_file "$SB/sample.conf" "")"
+is "auto-extracts name from comment" "US-FREE-6.conf" "$WG_SAVED"
 conf_set custom_wg_active "$WG_SAVED"
 egress_set_mode wireguard
 singbox_write_config >/dev/null 2>&1
@@ -565,7 +565,7 @@ is "wg outbound ignores commented IPv6 endpoint" "37.19.200.1" "$(jq -r '.outbou
 is "wg outbound parses port" "51820" "$(jq -r '.outbounds[] | select(.tag=="warp") | .server_port' "$WM_SINGBOX_CONF")"
 is "wg outbound parses both addresses" "2" "$(jq '.outbounds[] | select(.tag=="warp") | .local_address | length' "$WM_SINGBOX_CONF")"
 is "wg outbound sets direct loop-guard mark" "$WM_MARK_DIRECT" "$(jq -r '.outbounds[] | select(.tag=="warp") | .routing_mark' "$WM_SINGBOX_CONF")"
-is "outbound_label shows active WG name" "WG: US-FREE--6" "$(outbound_label)"
+is "outbound_label shows active WG name and IP" "WG: US-FREE-6 (37.19.200.1)" "$(outbound_label)"
 custom_wg_delete "$WG_SAVED"
 is "deleting last WG config reverts to warp mode" "warp" "$(egress_mode)"
 

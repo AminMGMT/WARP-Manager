@@ -290,6 +290,7 @@ singbox_write_config() {
         --argjson warpob "$warp_ob_json" \
         --argjson net "$net_json" \
         --arg port "$WM_SINGBOX_PORT" \
+        --arg probeport "${WM_PROBE_PORT:-47920}" \
         --arg warpmark "$WM_MARK_WARP" \
         --arg dirmark "$WM_MARK_DIRECT" '
     def direct_rules($rule):
@@ -314,6 +315,9 @@ singbox_write_config() {
                     sniff:true, sniff_override_destination:false }
                   + ( if $net then {network:$net} else {} end ) ) ]
             else [] end )
+        + ( if $warpmode == "wireguard" then
+              [ { type:"socks", tag:"probe", listen:"127.0.0.1", listen_port:($probeport|tonumber) } ]
+            else [] end )
       ),
       outbounds: (
         [
@@ -328,6 +332,8 @@ singbox_write_config() {
       ),
       route: {
         rules: (
+          ( if $warpmode == "wireguard" then [ { inbound:["probe"], outbound:"warp" } ] else [] end )
+          +
           # Carve-outs that always stay direct, placed first so they win over the
           # broad google.com / googleapis.com WARP rules below:
           #  - YouTube: keeps heavy video off the tunnel (youtubei.googleapis.com is
