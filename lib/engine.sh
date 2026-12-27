@@ -116,20 +116,17 @@ engine_config() {   # -> JSON on stdout
         if $v4 then
           [ $match + { ip_version:6, action:"reject" },
             $match + { action:"resolve", strategy:"ipv4_only" } ] else [] end;
-      # QUIC of a selected service is refused so apps fall back to TCP, which is
-      # the path that works reliably through a tunnel
+      # QUIC (UDP) goes through the tunnel like TCP: refusing it here would only
+      # drop the packets, and clients would sit waiting before they try TCP
       def via($d):
         if ($d|length) == 0 or ($vpn|not) then [] else
           v4_first({ domain:$d }) + v4_first({ domain_suffix:($d|subs) }) +
-          [ { network:"udp", domain:$d, action:"reject" },
-            { network:"udp", domain_suffix:($d|subs), action:"reject" },
-            { domain:$d, outbound:"exit" },
+          [ { domain:$d, outbound:"exit" },
             { domain_suffix:($d|subs), outbound:"exit" } ] end;
       def via_sets($c):
         if ($c|length) == 0 or ($vpn|not) then [] else
           v4_first({ rule_set:($c|map("geosite-" + .)) }) +
-          [ { network:"udp", rule_set:($c|map("geosite-" + .)), action:"reject" },
-            { rule_set:($c|map("geosite-" + .)), outbound:"exit" } ] end;
+          [ { rule_set:($c|map("geosite-" + .)), outbound:"exit" } ] end;
     {
       log: { level:"warn", timestamp:true },
       dns: { servers: [ { type:"local", tag:"local" } ] },

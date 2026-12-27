@@ -101,6 +101,10 @@ is "a selected domain goes through the server in use" "$(now)" "$(via "$SELECTED
 is "anything else goes direct" "direct" "$(via "$OTHER")"
 is "the SOCKS port follows the same rules" "$(now)" "$(via "$SELECTED" -x socks5h://127.0.0.1:47930)"
 is "other sites still work" "200" "$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' https://example.com/)"
+# an app that has both addresses of a selected name must end up on a working one
+v4="$(getent ahostsv4 speed.cloudflare.com | awk 'NR==1 { print $1 }')"
+is "a name with an IPv6 address still opens" "200" "$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' \
+    --resolve "speed.cloudflare.com:443:[2606:4700::6810:84e5],$v4" 'https://speed.cloudflare.com/__down?bytes=1000')"
 
 group "a new file in the folder"
 cp "$last" "$DIR/"

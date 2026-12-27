@@ -103,6 +103,11 @@ is "no IPv6 rules without IPv6" "0" "$(grep -c 'nfproto ipv6' <<<"$r")"
 is "no client interfaces when off" "0" "$(grep -c iifname <<<"$r")"
 yes_ "the engine's own packets are skipped" grep -q 'meta mark 0xcab1 return' <<<"$r"
 yes_ "IPv6 rules when the host has it" grep -q 'nfproto ipv6' <<<"$(redirect_rules 1)"
+is "normally nothing is refused at the firewall" "0" "$(redirect_rules 1 | grep -c reject)"
+r="$(redirect_rules 0 1)"
+is "with IPv4-only servers IPv6 web is refused, not redirected" "1 1 0" \
+   "$(grep -c 'reject with tcp reset' <<<"$r") $(grep -c 'reject with icmpv6' <<<"$r") $(grep -c 'ip6 to' <<<"$r")"
+yes_ "for this server's own traffic" grep -q 'hook output priority filter' <<<"$r"
 conf_set forward_mode vpn
 is "vpn mode adds its interfaces" "4" "$(redirect_rules 0 | grep -c iifname)"
 conf_set forward_mode off; conf_set forward_ifaces 'eth7 bad";drop'
@@ -174,6 +179,7 @@ out_exit() { q '[.route.rules[] | select(.outbound=="exit") | .domain_suffix // 
 is "selected services and your domains use it" "true" "$(out_exit | jq 'index(".openai.com") != null and index(".google.com") != null and index(".custom.example.net") != null')"
 is "an unselected one does not" "true" "$(out_exit | jq 'index(".claude.ai") == null')"
 is "everything else is direct" '"direct"' "$(q .route.final)"
+is "QUIC is not dropped, it takes the same way" "0" "$(q '[.route.rules[] | select(.network=="udp" and .action=="reject")] | length')"
 is "YouTube is carved out before Google" "true" "$(q '(.route.rules | map((.domain_suffix//[])|index(".youtube.com")!=null) | index(true)) < (.route.rules | map((.domain_suffix//[])|index(".google.com")!=null) | index(true))')"
 is "IPv4-only servers refuse IPv6 for those services" "true" "$(q '[.route.rules[] | select(.ip_version==6 and .action=="reject") | .domain_suffix // [] | .[]] | index(".google.com") != null')"
 is "and look names up as IPv4" '"ipv4_only"' "$(q '[.route.rules[] | select(.inbound=="probe-vpn" and .action=="resolve")][0].strategy')"
@@ -183,6 +189,11 @@ engine_config >"$SB/c.json"
 is "servers with IPv6 refuse nothing" "0" "$(q '[.route.rules[] | select(.ip_version==6)] | length')"
 FILLED="$S"; new_folder; engine_config >"$SB/c.json"; S="$FILLED"; conf_set servers_dir "$S"
 is "without servers there is no tunnel and nothing is refused" "0" "$(q '[.endpoints[], (.outbounds[] | select(.tag!="direct")), (.route.rules[] | select(.outbound=="exit" or .action=="reject"))] | length')"
+
+# the firewall follows what the engine config says about IPv6
+cp "$SB/c.json" "$WM_ENGINE_CONF"; no_ "servers with IPv6: nothing to refuse" _ipv4_only_tunnel
+wg us-nyc "$K1" us-nyc.prod.surfshark.com:51820
+engine_config >"$WM_ENGINE_CONF"; yes_ "an IPv4-only server: refuse IPv6" _ipv4_only_tunnel
 
 # --- picking the fastest -------------------------------------------------------
 group "fastest server"

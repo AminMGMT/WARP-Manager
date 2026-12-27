@@ -52,8 +52,8 @@ forward_ifaces() {   # nft iifname patterns, one per line
 }
 
 # --- rules ----------------------------------------------------------------
-redirect_rules() {   # <1 if IPv6> -> nft ruleset on stdout
-    local v6="$1" m="$WM_DIVERT_MARK" p="$WM_TPROXY_PORT" engine pat
+redirect_rules() {   # <1: redirect IPv6> [1: refuse IPv6 web] -> nft ruleset on stdout
+    local v6="$1" refuse6="${2:-0}" m="$WM_DIVERT_MARK" p="$WM_TPROXY_PORT" engine pat
     engine="$(printf '0x%x' "$WM_ENGINE_MARK")"
     cat <<EOF
 table inet $WM_NFT_TABLE {}
@@ -108,8 +108,42 @@ EOF
 EOF
     cat <<EOF
     }
-}
 EOF
+    [[ "$refuse6" == 1 ]] && _refuse6_rules "$engine"
+    echo "}"
+}
+
+# The servers carry IPv4 only. Refused here, before a connection exists, an app
+# moves on to IPv4 at once; refused later by the engine it would not.
+_refuse6_rules() {   # <engine mark>
+    local pat
+    cat <<EOF
+    chain refuse6 {
+        meta nfproto != ipv6 return
+        meta mark $1 return
+        fib daddr type local return
+        ip6 daddr @local6 return
+        tcp dport { 80, 443 } counter reject with tcp reset
+        udp dport 443 counter reject with icmpv6 type port-unreachable
+    }
+
+    chain output6 {
+        type filter hook output priority filter; policy accept;
+        jump refuse6
+    }
+
+    chain forward6 {
+        type filter hook forward priority filter; policy accept;
+EOF
+    while read -r pat; do
+        [[ -n "$pat" ]] && echo "        iifname \"$pat\" jump refuse6"
+    done < <(forward_ifaces | sort -u)
+    echo "    }"
+}
+
+# does the running config refuse IPv6 for the selected services?
+_ipv4_only_tunnel() {
+    jq -e '.route.rules | any(.ip_version == 6 and .action == "reject")' "$WM_ENGINE_CONF" >/dev/null 2>&1
 }
 
 _ip_rules_del() {
@@ -124,7 +158,9 @@ _ip_rules_del() {
 redirect_up() {
     require_root
     has_cmd nft || die "nftables is not installed."
-    local v6=0; host_has_v6 && v6=1
+    local v6=0 refuse6=0; host_has_v6 && v6=1
+    # never on a server that has no IPv4 to fall back to
+    if _ipv4_only_tunnel && [[ -n "$(ip -4 route show default 2>/dev/null)" ]]; then v6=0 refuse6=1; fi
     sysctl -qw net.ipv4.conf.all.route_localnet=1 2>/dev/null || true
     _ip_rules_del
     ip -4 rule add fwmark "$WM_DIVERT_MARK" lookup "$WM_DIVERT_TABLE" \
@@ -134,7 +170,7 @@ redirect_up() {
         ip -6 rule add fwmark "$WM_DIVERT_MARK" lookup "$WM_DIVERT_TABLE" 2>/dev/null \
             && ip -6 route replace local default dev lo table "$WM_DIVERT_TABLE" 2>/dev/null || v6=0
     fi
-    redirect_rules "$v6" | nft -f - || { _ip_rules_del; log_error "Could not load the nftables rules."; return 1; }
+    redirect_rules "$v6" "$refuse6" | nft -f - || { _ip_rules_del; log_error "Could not load the nftables rules."; return 1; }
 }
 
 redirect_down() {

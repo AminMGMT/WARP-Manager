@@ -75,10 +75,12 @@ services, own domains and settings.
 - **Failover:** the server in use is checked every 30 s and left as soon as it
   stops answering. Only when none answers do the services go direct, until one
   comes back.
-- **Transparent mode:** TCP 80/443 and UDP 443 of the server, and of VPN clients or
-  proxy containers, is redirected with nftables. QUIC of selected services is
-  refused so apps fall back to TCP. With IPv4-only servers, IPv6 of those services
-  is refused too. The redirect only exists while the engine is running.
+- **Transparent mode:** TCP 80/443 and UDP 443 (QUIC) of the server, and of VPN
+  clients or proxy containers, is redirected with nftables. The redirect only
+  exists while the engine is running.
+- **IPv6:** Surfshark files carry IPv4 only. With such servers the server's and
+  clients' IPv6 web connections are refused at the firewall, so apps use IPv4 at
+  once.
 - **SOCKS mode:** `127.0.0.1:47930`, for panels where you choose outbounds yourself.
   Set `transparent=0` in `/etc/warp-manager/manager.conf` to use only this.
 - YouTube stays direct even with "All Google Services" selected.
